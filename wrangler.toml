@@ -3,4 +3,5 @@ main = "src/index.js"
 compatibility_date = "2026-12-08"
 [[d1_databases]]
 binding = "DB"
-database_name = "modevo-sales"
+database_name = "modevosales"
+database_id = "6045752d-f093-4679-a745-171383521ec1"
