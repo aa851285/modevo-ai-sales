@@ -1,0 +1,18 @@
+export default { async fetch(request, env) {
+const headers={'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','x-frame-options':'DENY'};
+if(!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length<16) return new Response('Setup required: configure ADMIN_PASSWORD secret (16+ characters).',{status:503});
+const auth=request.headers.get('Authorization')||''; let valid=false; try {valid=atob(auth.slice(6))==='admin:'+env.ADMIN_PASSWORD && auth.startsWith('Basic ')}catch{}
+if(!valid)return new Response('Login required',{status:401,headers:{'WWW-Authenticate':'Basic realm="Modevo Sales"','Cache-Control':'no-store'}});
+if(!env.DB)return new Response('Setup required: bind D1 database as DB',{status:503});
+await env.DB.prepare("CREATE TABLE IF NOT EXISTS leads (id INTEGER PRIMARY KEY, business TEXT NOT NULL, email TEXT UNIQUE NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')").run();
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+if(request.method==='POST'){
+if(request.headers.get('Origin')!==new URL(request.url).origin)return new Response('Forbidden',{status:403});
+const f=await request.formData(); const action=f.get('action');
+if(action==='add'){const vals=['business','email','subject','body'].map(k=>String(f.get(k)||'').trim()); vals[1]=vals[1].toLowerCase(); if(vals.some(v=>!v||v.length>10000)||!/^\S+@\S+\.\S+$/.test(vals[1]))return new Response('Invalid lead',{status:400}); await env.DB.prepare('INSERT OR IGNORE INTO leads (business,email,subject,body) VALUES (?,?,?,?)').bind(...vals).run();}
+else if(['approved','rejected'].includes(action)){await env.DB.prepare("UPDATE leads SET status=? WHERE id=? AND status='pending'").bind(action,Number(f.get('id'))).run();}
+return Response.redirect(new URL('/',request.url),303);
+}
+const {results}=await env.DB.prepare('SELECT * FROM leads ORDER BY id DESC LIMIT 200').all();
+return new Response('<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Modevo Sales</title><style>body{font:16px system-ui;background:#101827;color:#fff;max-width:900px;margin:auto;padding:20px}section,article{background:#202c40;padding:20px;border-radius:12px;margin:16px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:6px 0;border-radius:6px;border:0;font:inherit}button{background:#ff914d;color:#111;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>MODEVO AI SALES</h1><p>Daily target: 20 leads · Email delivery disabled</p><section><h2>Add prospect</h2><form method="post"><input type="hidden" name="action" value="add"><input name="business" placeholder="Business name" required><input type="email" name="email" placeholder="Public business email" required><input name="subject" placeholder="Subject" required><textarea name="body" placeholder="Personalized email draft" required></textarea><button>Add lead</button></form></section><h2>Lead queue</h2>'+results.map(r=>'<article><h3>'+esc(r.business)+'</h3><p>'+esc(r.email)+' · '+esc(r.status)+'</p><strong>'+esc(r.subject)+'</strong><pre>'+esc(r.body)+'</pre>'+(r.status==='pending'?'<form method="post"><input type="hidden" name="id" value="'+r.id+'"><button name="action" value="approved">Approve draft</button><button name="action" value="rejected">Reject</button></form>':'')+'</article>').join('')+'</html>',{headers});
+}};
