@@ -303,109 +303,132 @@ return new Response(`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Modevo Sales</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600..800&amp;family=DM+Sans:wght@400..750&amp;display=swap" rel="stylesheet">
 <style>
 :root {
   color-scheme: light;
-  --ink: #231840;
-  --sub: #514867;
-  --line: #ded7ee;
-  --paper: #fff;
-  --accent: #5832b3;
-  --focus: #693bd3;
+  --ink: #142725;
+  --sub: #52635e;
+  --line: #d5e1da;
+  --paper: #fffefa;
+  --accent: #00614e;
+  --focus: #057c67;
+  --display: "Bricolage Grotesque", "DM Sans", system-ui, sans-serif;
+  --body: "DM Sans", system-ui, sans-serif;
 }
 * { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: radial-gradient(ellipse at 0 12rem, #ede3ff 0, transparent 38rem),
-              radial-gradient(ellipse at 100% 20rem, #ffe8df 0, transparent 36rem), #f8f6fc;
-  color: var(--ink);
-  font: 1rem/1.5 system-ui, sans-serif;
-}
+body { margin: 0; background: #f0f4ef; color: var(--ink); font: 1rem/1.55 var(--body); }
+[hidden] { display: none !important; }
 a { color: var(--accent); text-underline-offset: .22em; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
-header {
-  background: radial-gradient(ellipse at 96% -42%, #e05e62 0, transparent 50%),
-              linear-gradient(110deg, #241047, #462078 58%, #65275e);
-  color: white;
-  border-bottom: 4px solid #efa175;
+.wrap { width: min(1220px, calc(100% - 3rem)); margin-inline: auto; }
+.site-header {
+  color: #f4fff7;
+  background: radial-gradient(ellipse at 78% 110%, #287960 0, transparent 50%),
+              linear-gradient(112deg, #10312c, #155044 73%, #153d36);
+  border-bottom: 1px solid #458271;
 }
-.wrap { width: min(1180px, calc(100% - 2rem)); margin-inline: auto; }
-.top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding-block: 2.05rem; }
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem 1.4rem; padding-block: 1rem; border-bottom: 1px solid #c2e5d533; }
+.wordmark { color: #f4fff7; font-family: var(--display); font-size: 1.22rem; font-weight: 800; letter-spacing: -.04em; text-decoration: none; }
+.workspace-nav { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.workspace-nav a { color: #f4fff7; padding: .43rem .72rem; border-radius: .45rem; font-size: .9rem; font-weight: 680; text-decoration: none; }
+.workspace-nav a:hover { background: #ffffff23; }
+.workspace-nav a:focus-visible, .wordmark:focus-visible { outline-color: #f7dc93; }
+.workspace-nav .nav-import { margin-left: .3rem; background: #f6df9a; color: #263928; }
+.workspace-nav .nav-import:hover { background: #ffedb7; }
+.hero { display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding-block: 1.7rem 1.9rem; }
 h1, h2, h3, p { margin: 0; }
-h1 { font-size: clamp(1.9rem, 4vw, 2.8rem); font-weight: 780; letter-spacing: -.06em; line-height: 1.08; }
-h2 { font-size: 1.35rem; line-height: 1.25; letter-spacing: -.035em; }
-h3 { font-size: 1.12rem; letter-spacing: -.02em; overflow-wrap: anywhere; }
-nav { display: flex; flex-wrap: wrap; gap: .45rem; }
-nav a { color: white; padding: .45rem .75rem; border-radius: .6rem; font-size: .9rem; font-weight: 650; text-decoration: none; }
-nav a:hover, nav a:focus-visible { background: #ffffff25; text-decoration: underline; outline-color: #ffd4bd; }
-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(16rem, 21rem); gap: 1.25rem; align-items: start; padding-block: 1.55rem 2.4rem; }
-section, .lead { min-width: 0; border: 1px solid var(--line); border-radius: 1rem; padding: 1.2rem; }
-section { background: var(--paper); box-shadow: 0 .5rem 1.4rem #3320520a; }
-#queue { border-top: 4px solid #8055d9; }
-aside { display: grid; gap: 1rem; min-width: 0; }
-#add { border-top: 4px solid #8e63d7; }
-#email { border-top: 4px solid #6b9cef; }
-#booking { background: linear-gradient(135deg, #fff7f2, #fff0e8); border-color: #edc9b9; border-top: 4px solid #df815e; }
-#booking a { color: #713328; font-weight: 650; }
-.lead-list { display: grid; gap: .85rem; margin-top: .85rem; }
-.lead { background: linear-gradient(135deg, #faf7ff, #fff 64%); border-left: 3px solid #c5aceb; }
-.lead-header, .actions { display: flex; gap: .65rem .9rem; flex-wrap: wrap; align-items: start; }
+h1, h2, h3 { font-family: var(--display); letter-spacing: -.035em; line-height: 1.14; }
+h1 { font-size: clamp(2.05rem, 5vw, 3.6rem); font-weight: 760; letter-spacing: -.065em; }
+h2 { font-size: 1.45rem; font-weight: 740; }
+h3 { font-size: 1.16rem; font-weight: 710; overflow-wrap: anywhere; }
+.daily-target { color: #e3f5eb; font-size: .9rem; border-top: 1px solid #a0d5bf80; padding-top: .45rem; }
+.daily-target strong { color: #f6df9a; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(17rem, 22rem); align-items: start; gap: 1.3rem; padding-block: 1.4rem 2.5rem; }
+section { min-width: 0; border: 1px solid var(--line); border-radius: 1rem; padding: 1.25rem; background: var(--paper); }
+section[id], #import { scroll-margin-top: 1rem; }
+#queue { box-shadow: 0 .55rem 1.4rem #15352e0a; }
+aside { display: grid; gap: .9rem; min-width: 0; }
+aside h2, #import h2 { font-size: 1.22rem; }
+#email-activity { background: #e4f3eb; border-color: #c7e1d4; }
+#booking { background: #fff6df; border-color: #eaddbb; }
+#booking a { display: inline-block; margin-top: .2rem; color: #62470b; font-weight: 750; }
+#email { background: #f7faf7; }
+.lead-list { display: grid; gap: .7rem; margin-top: .6rem; }
+.lead { min-width: 0; background: #fff; border: 1px solid var(--line); border-radius: .75rem; padding: 1rem; }
+.lead-header, .actions { display: flex; gap: .6rem .8rem; flex-wrap: wrap; align-items: start; }
 .lead-header { justify-content: space-between; }
 .lead-header > div { min-width: 0; }
 .recipient, .meta, .panel-copy { color: var(--sub); overflow-wrap: anywhere; }
-.subject { margin: .8rem 0 .5rem; font-weight: 700; overflow-wrap: anywhere; }
-.badge { color: #453463; background: #eee8f8; border-radius: 10rem; padding: .18rem .65rem; font-size: .8rem; font-weight: 720; }
-.badge[data-status=pending] { color: #713b12; background: #ffe8cc; }
-.badge[data-status=approved] { color: #145c44; background: #d7f5e8; }
-.badge[data-status=sent] { color: #1c4f8a; background: #dcecff; }
-.badge[data-status=rejected] { color: #823345; background: #ffe4ea; }
-details { border-top: 1px solid var(--line); padding-top: .6rem; }
-summary { cursor: pointer; color: var(--accent); font-weight: 670; }
+.recipient { margin-top: .18rem; font-size: .92rem; }
+.subject { margin: .65rem 0 .45rem; font-weight: 720; overflow-wrap: anywhere; }
+.badge { color: #43564d; background: #edf2ec; border-radius: 99rem; padding: .19rem .62rem; font-size: .8rem; font-weight: 750; }
+.badge[data-status=pending] { color: #654806; background: #fff0c7; }
+.badge[data-status=approved] { color: #125843; background: #d7f3e5; }
+.badge[data-status=sent] { color: #214d70; background: #e1eff8; }
+.badge[data-status=rejected] { color: #7b3147; background: #fde5ec; }
+details { border-top: 1px solid var(--line); padding-top: .65rem; }
+summary { cursor: pointer; color: var(--accent); font-weight: 710; }
 .draft { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .65rem; }
-form { margin-top: .8rem; }
-label { display: block; font-size: .9rem; font-weight: 680; margin-bottom: .24rem; }
-input:not([type=hidden]), select, textarea { display: block; width: 100%; border: 1px solid #a99bbf; border-radius: .55rem; padding: .56rem .65rem; font: inherit; color: inherit; background: white; }
+form { margin-top: .75rem; }
+label { display: block; font-size: .88rem; font-weight: 730; margin-bottom: .25rem; }
+input:not([type=hidden]), select, textarea {
+  display: block; width: 100%; border: 1px solid #9eb2a8; border-radius: .55rem;
+  padding: .55rem .65rem; font: inherit; color: inherit; background: white;
+}
 textarea { resize: vertical; }
+#import textarea { font-family: ui-monospace, monospace; font-size: .91rem; }
 .field + .field { margin-top: .65rem; }
-button { border: 1px solid var(--accent); border-radius: .6rem; padding: .5rem .85rem; min-height: 2.65rem; font: inherit; font-weight: 700; cursor: pointer; background: var(--accent); color: white; }
-button:hover { background: #47258f; }
+button { border: 1px solid var(--accent); border-radius: .53rem; padding: .47rem .84rem; min-height: 2.65rem; font: inherit; font-weight: 730; cursor: pointer; background: var(--accent); color: white; }
+button:hover { background: #004d3e; }
 button.secondary { background: #fff; color: var(--accent); }
-button.secondary:hover { background: #f1ebff; }
-button[value=send_lead] { background: #176249; border-color: #176249; }
-button[value=send_lead]:hover { background: #124c39; }
-aside button, details button { margin-top: .6rem; }
-.filters { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; padding: .75rem; background: #f4effc; border-radius: .75rem; }
+button.secondary:hover { background: #e8f4ed; }
+button[value=send_lead] { background: #153f34; border-color: #153f34; }
+button[value=send_lead]:hover { background: #0c3027; }
+aside button, details button { margin-top: .55rem; }
+.filters { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; margin-top: .6rem; }
 .filters .search { flex: 1 1 11rem; }
-.status-filters { margin: .95rem 0 .65rem; }
-.status-filters a { background: #f3edff; color: #4d3581; border: 1px solid #e0d6f4; border-radius: 999px; padding: .42rem .75rem; }
-.status-filters a:hover { background: #e9defc; }
+.status-filters { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .85rem; }
+.status-filters a { background: #f0f5ef; color: #294d41; border: 1px solid #d9e5db; border-radius: .5rem; padding: .43rem .66rem; font-size: .85rem; font-weight: 700; text-decoration: none; }
+.status-filters a:hover { background: #deeee4; }
 .status-filters a[aria-current=true] { background: var(--accent); color: white; border-color: var(--accent); }
-.status-filters a:focus-visible { outline-color: var(--focus); }
 #queue-results[aria-busy=true] { opacity: .72; }
 button:disabled { opacity: .65; cursor: wait; }
-.meta, .panel-copy { margin-top: .4rem; }
-.notice { margin-top: .7rem; border-left: 3px solid var(--accent); border-radius: .35rem; padding: .55rem .7rem; background: #efe8ff; }
-.empty { padding: 1.2rem 0; color: var(--sub); }
-#email-activity { border-top: 4px solid #40a78e; }
-#open-notices ul { list-style: none; margin: .7rem 0 0; padding: 0; }
-#open-notices li { margin-top: .45rem; padding: .55rem .7rem; background: #e5f6ef; border-radius: .5rem; overflow-wrap: anywhere; }
-@media (max-width: 760px) {
+.meta, .panel-copy { margin-top: .45rem; }
+#visible-leads { margin-top: .8rem; font-size: .9rem; }
+.notice { margin-top: .65rem; border-left: 3px solid var(--accent); border-radius: .35rem; padding: .5rem .68rem; background: #e4f3e9; }
+.empty { padding: 1rem 0; color: var(--sub); }
+#open-notices ul { list-style: none; margin: .65rem 0 0; padding: 0; }
+#open-notices li { margin-top: .4rem; padding: .5rem .65rem; background: #f8fdf9; border-radius: .45rem; overflow-wrap: anywhere; font-size: .91rem; }
+@media (max-width: 800px) {
   main { grid-template-columns: 1fr; }
-  .filters .search { flex-basis: 100%; }
-  .top { padding-block: 1.25rem; }
+  .top { align-items: start; }
+  .wrap { width: calc(100% - 1.6rem); }
 }
-@media (max-width: 400px) {
-  .wrap { width: calc(100% - 1.25rem); }
+@media (max-width: 450px) {
+  .hero { align-items: start; padding-block: 1.25rem; }
   section, .lead { padding: .85rem; }
-  nav a { padding-inline: .45rem; }
+  .workspace-nav a { padding-inline: .45rem; }
 }
 </style>
 </head>
 <body>
-<header><div class="wrap top"><h1>Modevo Sales</h1><nav aria-label="Workspace"><a href="#queue">Lead queue</a><a href="#email-activity">Email activity</a><a href="#add">Add prospect</a><a href="#email">Email test</a><a href="#import">JSON import</a></nav></div></header>
+<header class="site-header">
+  <div class="wrap">
+    <div class="top">
+      <a class="wordmark" href="/">Modevo Design</a>
+      <nav class="workspace-nav" aria-label="Workspace">
+        <a href="#queue">Lead queue</a><a href="#email-activity">Email activity</a><a href="#booking">Discovery calls</a><a href="#add">Add prospect</a><a href="#import" class="nav-import">JSON import</a>
+      </nav>
+    </div>
+    <div class="hero"><h1>Sales workspace</h1><p class="daily-target">Daily target <strong>20 leads</strong></p></div>
+  </div>
+</header>
 <main class="wrap">
 <section id="queue" aria-labelledby="queue-title">
-  <h2 id="queue-title">Lead queue</h2><p class="meta">Daily target · 20 leads</p>
+  <h2 id="queue-title">Lead queue</h2>
   ${env.RESEND_WEBHOOK_SECRET ? '' : '<p class="meta">Connect the Resend webhook to see delivery updates here.</p>'}
   ${sendMessage || draftMessage ? '<p class="notice" role="status">' + esc(sendMessage || draftMessage) + '</p>' : ''}
   <nav class="status-filters" aria-label="Filter leads by status">${filterLinks}</nav>
@@ -426,6 +449,10 @@ button:disabled { opacity: .65; cursor: wait; }
       : '<p class="panel-copy">No email opens recorded yet.</p>'}
   </div>
 </section>
+<section id="booking" aria-labelledby="booking-title">
+  <h2 id="booking-title">Discovery calls</h2>
+  <p class="panel-copy"><a href="https://calendar.app.google/UvNLeAtEVs6x4uFPA" target="_blank" rel="noopener noreferrer">Open Google Calendar booking page</a></p>
+</section>
 <section id="add">
   <h2>Add prospect</h2>
   <form method="post"><input type="hidden" name="action" value="add">
@@ -436,16 +463,12 @@ button:disabled { opacity: .65; cursor: wait; }
     <button>Add lead</button>
   </form>
 </section>
-<section id="booking" aria-labelledby="booking-title">
-  <h2 id="booking-title">Discovery calls</h2>
-  <p class="panel-copy"><a href="https://calendar.app.google/UvNLeAtEVs6x4uFPA" target="_blank" rel="noopener noreferrer">Open Google Calendar booking page</a></p>
-</section>
+<div id="import">${bulkImport}</div>
 <section id="email">
   <h2>Email delivery test</h2><p class="panel-copy">Send a test to info@modevodesign.com through Resend.</p>
   ${smtpMessage ? '<p class="notice" role="status">' + esc(smtpMessage) + '</p>' : ''}
   <form method="post"><button name="action" value="smtp_test">Send Test Email</button></form>
 </section>
-<div id="import">${bulkImport}</div>
 </aside>
 </main>
 <script>
