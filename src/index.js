@@ -184,6 +184,10 @@ button.secondary{background:white;color:var(--accent)} aside button{margin-top:.
     <button>Add lead</button>
   </form>
 </section>
+<section aria-labelledby="booking-title">
+  <h2 id="booking-title">Discovery calls</h2>
+  <p class="panel-copy"><a href="https://calendar.app.google/UvNLeAtEVs6x4uFPA" target="_blank" rel="noopener noreferrer">Open Google Calendar booking page</a></p>
+</section>
 <section id="email">
   <h2>Email delivery test</h2><p class="panel-copy">Send a test to info@modevodesign.com through Resend.</p>
   ${smtpMessage ? '<p class="notice" role="status">' + esc(smtpMessage) + '</p>' : ''}
