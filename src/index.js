@@ -12,7 +12,7 @@ const f=await request.formData(); const action=f.get('action');
 if(action==='smtp_test'){
 if(!env.SMTP_API_KEY || env.SMTP_API_KEY.length<32)return new Response('SMTP_API_KEY secret missing or too short',{status:503});
 try {
-const upstream=await fetch('https://modevodesign.com/sales-api/send-email.php',{method:'POST',headers:{'X-API-Key':env.SMTP_API_KEY,'Content-Type':'application/json'},body:'{}',redirect:'error',signal:AbortSignal.timeout(25000)});
+const upstream=await fetch('https://modevodesign.com/modevo-sales-area/sales-api/send-email.php',{method:'POST',headers:{'X-API-Key':env.SMTP_API_KEY,'Content-Type':'application/json'},body:'{}',redirect:'error',signal:AbortSignal.timeout(25000)});
 const data=await upstream.json();
 if(upstream.ok && data.success===true)return Response.redirect(new URL('/?smtp=ok',request.url),303);
 return Response.redirect(new URL('/?smtp=failed',request.url),303);
