@@ -11,28 +11,33 @@ if(request.headers.get('Origin')!==new URL(request.url).origin)return new Respon
 const f=await request.formData(); const action=f.get('action');
 if(action==='smtp_test'){
 const result = code => Response.redirect(new URL('/?smtp=' + code, request.url), 303);
-if (!env.SMTP_API_KEY || env.SMTP_API_KEY.length < 32) return result('missing-key');
+if (!env.RESEND_API_KEY?.trim()) return result('missing-key');
 const controller = new AbortController();
-const timeout = setTimeout(() => controller.abort(), 60000);
+const timeout = setTimeout(() => controller.abort(), 15000);
 try {
-  const upstream = await fetch('https://modevodesign.com/modevo-sales-area/sales-api/send-email.php', {
+  const upstream = await fetch('https://api.resend.com/emails', {
     method: 'POST',
-    headers: {'X-API-Key': env.SMTP_API_KEY, 'Content-Type': 'application/json'},
-    body: '{}',
-    redirect: 'manual',
+    headers: {
+      'Authorization': 'Bearer ' + env.RESEND_API_KEY.trim(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: 'Modevo Sales <info@modevodesign.com>',
+      to: ['info@modevodesign.com'],
+      subject: 'Modevo email API test',
+      text: 'Resend is working.',
+    }),
+    redirect: 'error',
     signal: controller.signal,
   });
-  if (upstream.status >= 300 && upstream.status < 400) return result('redirect');
   if (!upstream.ok) return result(String(upstream.status));
   const data = await upstream.json().catch(error => {
     if (error instanceof SyntaxError) return null;
     throw error;
   });
-  return result(data?.success === true ? 'ok' : 'unexpected');
-} catch (error) {
-  if (controller.signal.aborted) return result('timeout');
-  console.error('SMTP endpoint request failed', error);
-  return result('connection');
+  return result(typeof data?.id === 'string' && data.id ? 'ok' : 'unexpected');
+} catch {
+  return result(controller.signal.aborted ? 'timeout' : 'connection');
 } finally {
   clearTimeout(timeout);
 }
@@ -53,18 +58,16 @@ return Response.redirect(new URL('/',request.url),303);
 const {results}=await env.DB.prepare('SELECT * FROM leads ORDER BY id DESC LIMIT 200').all();
 const smtpResult = new URL(request.url).searchParams.get('smtp') || '';
 const smtpMessages = new Map([
-  ['ok', 'SMTP accepted the test email. Check the Roundcube inbox.'],
-  ['missing-key', 'Cloudflare is missing a valid SMTP_API_KEY secret.'],
-  ['401', 'The PHP endpoint returned HTTP 401. Check that SMTP_API_KEY in Cloudflare matches api_key in smtp-config.php.'],
-  ['404', 'The PHP endpoint returned HTTP 404. Check the URL and file location in cPanel.'],
-  ['500', 'The PHP endpoint returned HTTP 500. Check the PHP error log in cPanel for a Modevo SMTP entry from this test.'],
-  ['redirect', 'The PHP endpoint redirected the request. Check the endpoint URL and redirect rules.'],
-  ['timeout', 'The PHP endpoint did not respond within 60 seconds. Check the PHP and SMTP logs in cPanel.'],
-  ['connection', 'Cloudflare could not connect to the PHP endpoint. Check the Worker logs for the request error.'],
-  ['unexpected', 'The PHP endpoint returned an unexpected response. Check the PHP error log in cPanel.'],
-  ['failed', 'SMTP test failed. Run the test again to see the current error.'],
+  ['ok', 'Resend accepted the test email. Check the Roundcube inbox to confirm delivery.'],
+  ['missing-key', 'Cloudflare is missing the RESEND_API_KEY secret.'],
+  ['401', 'Resend returned HTTP 401. Check the RESEND_API_KEY secret in Cloudflare.'],
+  ['403', 'Resend returned HTTP 403. Check the API key permissions and verified sending domain.'],
+  ['429', 'Resend rate limited the request. Try again shortly.'],
+  ['timeout', 'Resend did not respond within 15 seconds. Check the Resend dashboard before retrying.'],
+  ['connection', 'Cloudflare could not connect to Resend. Check the Resend service status.'],
+  ['unexpected', 'Resend returned an unexpected response. Check the Resend dashboard.'],
 ]);
 const smtpMessage = smtpMessages.get(smtpResult) ??
-  (/^[45][0-9]{2}$/.test(smtpResult) ? 'The PHP endpoint returned HTTP ' + smtpResult + '.' : '');
-return new Response('<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Modevo Sales</title><style>body{font:16px system-ui;background:#101827;color:#fff;max-width:900px;margin:auto;padding:20px}section,article{background:#202c40;padding:20px;border-radius:12px;margin:16px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:6px 0;border-radius:6px;border:0;font:inherit}button{background:#ff914d;color:#111;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>MODEVO AI SALES</h1><p>Daily target: 20 leads · Customer email delivery disabled</p><section><h2>SMTP connection test</h2><p>Test sends only to info@modevodesign.com.</p>'+ (smtpMessage ? '<p>' + esc(smtpMessage) + '</p>' : '') +'<form method="post"><button name="action" value="smtp_test">Send Test Email</button></form></section><section><h2>Bulk import leads</h2><p>Paste a JSON array containing business, email, subject and body. Duplicate email addresses are skipped.</p>'+ (new URL(request.url).searchParams.has('imported')?'<p>Imported: '+esc(new URL(request.url).searchParams.get('imported'))+' · Skipped: '+esc(new URL(request.url).searchParams.get('skipped'))+'</p>':'') +'<form method="post"><textarea name="leads" rows="8" placeholder="Paste lead JSON here" required></textarea><button name="action" value="bulk_import">Import leads</button></form></section><section><h2>Add prospect</h2><form method="post"><input type="hidden" name="action" value="add"><input name="business" placeholder="Business name" required><input type="email" name="email" placeholder="Public business email" required><input name="subject" placeholder="Subject" required><textarea name="body" placeholder="Personalized email draft" required></textarea><button>Add lead</button></form></section><h2>Lead queue</h2>'+results.map(r=>'<article><h3>'+esc(r.business)+'</h3><p>'+esc(r.email)+' · '+esc(r.status)+'</p><strong>'+esc(r.subject)+'</strong><pre>'+esc(r.body)+'</pre>'+(r.status==='pending'?'<form method="post"><input type="hidden" name="id" value="'+r.id+'"><button name="action" value="approved">Approve draft</button><button name="action" value="rejected">Reject</button></form>':'')+'</article>').join('')+'</html>',{headers});
+  (/^[45][0-9]{2}$/.test(smtpResult) ? 'Resend returned HTTP ' + smtpResult + '. Check the Resend dashboard.' : '');
+return new Response('<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Modevo Sales</title><style>body{font:16px system-ui;background:#101827;color:#fff;max-width:900px;margin:auto;padding:20px}section,article{background:#202c40;padding:20px;border-radius:12px;margin:16px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:6px 0;border-radius:6px;border:0;font:inherit}button{background:#ff914d;color:#111;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>MODEVO AI SALES</h1><p>Daily target: 20 leads · Customer email delivery disabled</p><section><h2>Email delivery test</h2><p>Test sends only to info@modevodesign.com.</p>'+ (smtpMessage ? '<p>' + esc(smtpMessage) + '</p>' : '') +'<form method="post"><button name="action" value="smtp_test">Send Test Email</button></form></section><section><h2>Bulk import leads</h2><p>Paste a JSON array containing business, email, subject and body. Duplicate email addresses are skipped.</p>'+ (new URL(request.url).searchParams.has('imported')?'<p>Imported: '+esc(new URL(request.url).searchParams.get('imported'))+' · Skipped: '+esc(new URL(request.url).searchParams.get('skipped'))+'</p>':'') +'<form method="post"><textarea name="leads" rows="8" placeholder="Paste lead JSON here" required></textarea><button name="action" value="bulk_import">Import leads</button></form></section><section><h2>Add prospect</h2><form method="post"><input type="hidden" name="action" value="add"><input name="business" placeholder="Business name" required><input type="email" name="email" placeholder="Public business email" required><input name="subject" placeholder="Subject" required><textarea name="body" placeholder="Personalized email draft" required></textarea><button>Add lead</button></form></section><h2>Lead queue</h2>'+results.map(r=>'<article><h3>'+esc(r.business)+'</h3><p>'+esc(r.email)+' · '+esc(r.status)+'</p><strong>'+esc(r.subject)+'</strong><pre>'+esc(r.body)+'</pre>'+(r.status==='pending'?'<form method="post"><input type="hidden" name="id" value="'+r.id+'"><button name="action" value="approved">Approve draft</button><button name="action" value="rejected">Reject</button></form>':'')+'</article>').join('')+'</html>',{headers});
 }};
