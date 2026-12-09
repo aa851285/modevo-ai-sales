@@ -267,7 +267,7 @@ if(action==='edit_draft'){
   ).bind(subject.trim(), body.trim(), id).run();
   const current = new URL(request.url);
   const next = new URL('/', request.url);
-  for (const filter of ['q', 'status']) {
+  for (const filter of ['q', 'status', 'page']) {
     if (current.searchParams.has(filter)) next.searchParams.set(filter, current.searchParams.get(filter));
   }
   next.searchParams.set('draft', saved.meta.changes ? 'saved' : 'unavailable');
@@ -275,7 +275,12 @@ if(action==='edit_draft'){
   return Response.redirect(next, 303);
 }
 if(action==='send_lead'){
-  const result = code => Response.redirect(new URL('/?send=' + code + '#queue', request.url), 303);
+  const result = code => {
+    const next = new URL(request.url);
+    next.searchParams.set('send', code);
+    next.hash = 'queue';
+    return Response.redirect(next, 303);
+  };
   const id = Number(f.get('id'));
   if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400});
   const apiKey = env.RESEND_API_KEY?.trim();
@@ -312,7 +317,7 @@ const values=rows.map(r=>['business','email','subject','body'].map(k=>typeof r?.
 for(const v of values){v[1]=v[1].toLowerCase();if(v.some(x=>!x||x.length>10000)||!/^\S+@\S+\.\S+$/.test(v[1]))return new Response('Invalid lead in batch',{status:400});}
 const results=await env.DB.batch(values.map(v=>env.DB.prepare('INSERT OR IGNORE INTO leads (business,email,subject,body) VALUES (?,?,?,?)').bind(...v)));
 const count=results.reduce((n,r)=>n+(r.meta?.changes||0),0);
-return Response.redirect(new URL('/?imported='+count+'&skipped='+(values.length-count),request.url),303);
+return Response.redirect(new URL('/?status=pending&imported='+count+'&skipped='+(values.length-count)+'#queue',request.url),303);
 }
 if(action==='add'){const vals=['business','email','subject','body'].map(k=>String(f.get(k)||'').trim()); vals[1]=vals[1].toLowerCase(); if(vals.some(v=>!v||v.length>10000)||!/^\S+@\S+\.\S+$/.test(vals[1]))return new Response('Invalid lead',{status:400}); await env.DB.prepare('INSERT OR IGNORE INTO leads (business,email,subject,body) VALUES (?,?,?,?)').bind(...vals).run();}
 else if (action === 'approved' || action === 'rejected') {
@@ -338,17 +343,26 @@ const search = (params.get('q') || '').trim().slice(0, 120);
 const today = localToday();
 const requestedStatus = params.get('status');
 const status = requestedStatus === 'due' || statuses.has(requestedStatus) ? requestedStatus : '';
+const queuePageSize = 25;
+const where = `WHERE (? = '' OR leads.status = ? OR (? = 'due' AND follow_up_on <= ?))
+  AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)`;
+const matching = [status, status, status, today, search, search];
+const joinFollowUps = 'FROM leads LEFT JOIN lead_followups ON lead_followups.lead_id = leads.id';
+const {total} = await env.DB.prepare('SELECT COUNT(*) AS total ' + joinFollowUps + ' ' + where).bind(...matching).first();
+const pages = Math.max(1, Math.ceil(total / queuePageSize));
+const requestedPage = Number(params.get('page'));
+const queuePage = Number.isSafeInteger(requestedPage) ? Math.max(1, Math.min(requestedPage, pages)) : 1;
+const offset = (queuePage - 1) * queuePageSize;
 const {results} = await env.DB.prepare(
   `SELECT leads.*, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes,
     (SELECT event_type FROM delivery_events WHERE message_id = lead_messages.message_id
       AND event_type <> 'email.opened'
       ORDER BY occurred_at DESC, event_id DESC LIMIT 1) AS delivery_event
-  FROM leads LEFT JOIN lead_messages ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
-  LEFT JOIN lead_followups ON lead_followups.lead_id = leads.id
-  WHERE (? = '' OR status = ? OR (? = 'due' AND follow_up_on <= ?))
-    AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)
-  ORDER BY CASE WHEN ? = 'due' THEN follow_up_on END, leads.id DESC LIMIT 201`
-).bind(status, status, status, today, search, search, status).all();
+  ${joinFollowUps}
+  LEFT JOIN lead_messages ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
+  ${where}
+  ORDER BY CASE WHEN ? = 'due' THEN follow_up_on END, leads.id DESC LIMIT ? OFFSET ?`
+).bind(...matching, status, queuePageSize, offset).all();
 const smtpResult = params.get('smtp') || '';
 const smtpMessages = new Map([
   ['ok', 'Resend accepted the test email. Check the Roundcube inbox to confirm delivery.'],
@@ -364,7 +378,7 @@ const smtpMessages = new Map([
 const smtpMessage = smtpMessages.get(smtpResult) ??
   (/^[45][0-9]{2}$/.test(smtpResult) ? 'Resend returned HTTP ' + smtpResult + '. Check the Resend dashboard.' : '');
 
-const bulkImport = '<section><h2>Bulk import leads</h2><p>Paste a JSON array containing business, email, subject and body. Duplicate email addresses are skipped.</p>'+ (new URL(request.url).searchParams.has('imported')?'<p>Imported: '+esc(new URL(request.url).searchParams.get('imported'))+' · Skipped: '+esc(new URL(request.url).searchParams.get('skipped'))+'</p>':'') +'<form method="post"><textarea name="leads" rows="8" placeholder="Paste lead JSON here" required></textarea><button name="action" value="bulk_import">Import leads</button></form></secti';
+const bulkImport = '<section><h2>Bulk import leads</h2><p>Paste a JSON array containing business, email, subject and body. Duplicate email addresses are skipped.</p><form method="post"><textarea name="leads" rows="8" placeholder="Paste lead JSON here" required></textarea><button name="action" value="bulk_import">Import leads</button></form></secti';
 const sendResult = params.get('send');
 const sendMessages = new Map([
   ['ok', 'Resend accepted the lead email. Check Resend for delivery status.'],
@@ -378,7 +392,7 @@ const draftMessage = new Map([
   ['saved', 'Draft changes saved.'],
   ['unavailable', 'This draft can no longer be edited. Check its current status.'],
 ]).get(params.get('draft'));
-const queue = results.slice(0, 200).map(renderLead).join('');
+const queue = results.map(renderLead).join('');
 const filterLinks = [['', 'All leads'], ['due', 'Follow-ups due'], ...statuses].map(([value, label]) => {
   const target = new URL('/', request.url);
   if (search) target.searchParams.set('q', search);
@@ -386,13 +400,23 @@ const filterLinks = [['', 'All leads'], ['due', 'Follow-ups due'], ...statuses].
   return '<a href="' + esc(target.pathname + target.search + '#queue') + '" data-filter="' + value + '"' +
     (status === value ? ' aria-current="true"' : '') + '>' + label + '</a>';
 }).join('');
-const queueResults = '<p id="visible-leads" class="meta" data-count="' + Math.min(results.length, 200) +
-  '" data-overflow="' + (results.length > 200) + '">' + Math.min(results.length, 200) +
-  (results.length === 1 ? ' lead' : ' leads') + (results.length > 200 ? ' shown. Filter to narrow results.' : '') +
-  '</p><div class="lead-list">' + queue + '</div><p class="empty"' + (results.length ? ' hidden' : '') + '>' +
-  (search || status ? 'No leads match these filters.' : 'Add a prospect or import leads to start reviewing drafts.') + '</p>';
+function queuePageUrl(page) {
+  const target = new URL('/', request.url);
+  if (search) target.searchParams.set('q', search);
+  if (status) target.searchParams.set('status', status);
+  if (page > 1) target.searchParams.set('page', page);
+  return esc(target.pathname + target.search + '#queue');
+}
+const range = results.length ? 'Showing ' + (offset + 1) + '–' + (offset + results.length) + ' of ' + total + ' leads' : '0 leads';
+const pagination = pages > 1 ? '<nav class="queue-pagination" aria-label="Lead queue pagination">' +
+  (queuePage > 1 ? '<a data-queue-page href="' + queuePageUrl(queuePage - 1) + '">Previous</a>' : '') +
+  '<span>Page ' + queuePage + ' of ' + pages + '</span>' +
+  (queuePage < pages ? '<a data-queue-page href="' + queuePageUrl(queuePage + 1) + '">Next</a>' : '') + '</nav>' : '';
+const queueResults = '<p id="visible-leads" class="meta">' + range + '</p><div class="lead-list">' + queue +
+  '</div><p class="empty"' + (results.length ? ' hidden' : '') + '>' +
+  (search || status ? 'No leads match these filters.' : 'Add a prospect or import leads to start reviewing drafts.') + '</p>' + pagination;
 if (request.headers.get('X-Modevo-Queue') === '1') {
-  return Response.json({results: queueResults, status, search}, {headers: {'Cache-Control': 'no-store'}});
+  return Response.json({results: queueResults, status, search, page: queuePage}, {headers: {'Cache-Control': 'no-store'}});
 }
 const [opens, followUps] = await Promise.all([recentEmailOpens(env.DB), dueFollowUps(env.DB, today)]);
 return new Response(`<!doctype html>
@@ -442,8 +466,6 @@ h1, h2, h3 { font-family: var(--display); letter-spacing: -.035em; line-height: 
 h1 { font-size: clamp(2.05rem, 5vw, 3.6rem); font-weight: 760; letter-spacing: -.065em; }
 h2 { font-size: 1.45rem; font-weight: 740; }
 h3 { font-size: 1.16rem; font-weight: 710; overflow-wrap: anywhere; }
-.daily-target { color: #e3f5eb; font-size: .9rem; border-top: 1px solid #a0d5bf80; padding-top: .45rem; }
-.daily-target strong { color: #f6df9a; }
 main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(17rem, 22rem); align-items: start; gap: 1.3rem; padding-block: 1.4rem 2.5rem; }
 section { min-width: 0; border: 1px solid var(--line); border-radius: 1rem; padding: 1.25rem; background: var(--paper); }
 section[id], #import { scroll-margin-top: 1rem; }
@@ -503,6 +525,10 @@ aside button, details button { margin-top: .55rem; }
 button:disabled { opacity: .65; cursor: wait; }
 .meta, .panel-copy { margin-top: .45rem; }
 #visible-leads { margin-top: .8rem; font-size: .9rem; }
+.queue-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .6rem; margin-top: 1rem; }
+.queue-pagination span { color: var(--sub); font-size: .88rem; }
+.queue-pagination a { border: 1px solid var(--line); background: #f4f8f4; border-radius: .55rem; padding: .4rem .75rem; font-size: .9rem; font-weight: 720; text-decoration: none; }
+.queue-pagination a:hover { background: #e4f2e8; }
 .notice { margin-top: .65rem; border-left: 3px solid var(--accent); border-radius: .35rem; padding: .5rem .68rem; background: #e4f3e9; }
 .empty { padding: 1rem 0; color: var(--sub); }
 #open-notices ul { list-style: none; margin: .65rem 0 0; padding: 0; }
@@ -541,12 +567,13 @@ button:disabled { opacity: .65; cursor: wait; }
         <a href="#queue">Lead queue</a><a href="#followups">Follow-ups</a><a href="#email-activity">Email activity</a><a href="#booking">Discovery calls</a><a href="#add">Add prospect</a><a href="#import" class="nav-import">JSON import</a>
       </nav>
     </div>
-    <div class="hero"><h1>Sales workspace</h1><p class="daily-target">Daily target <strong>20 leads</strong></p></div>
+    <div class="hero"><h1>Sales workspace</h1></div>
   </div>
 </header>
 <main class="wrap">
 <section id="queue" aria-labelledby="queue-title">
   <h2 id="queue-title">Lead queue</h2>
+  ${params.has('imported') ? '<p class="notice" role="status">Imported: ' + esc(params.get('imported')) + ' · Skipped: ' + esc(params.get('skipped')) + '</p>' : ''}
   ${env.RESEND_WEBHOOK_SECRET ? '' : '<p class="meta">Connect the Resend webhook to see delivery updates here.</p>'}
   ${sendMessage || draftMessage ? '<p class="notice" role="status">' + esc(sendMessage || draftMessage) + '</p>' : ''}
   ${params.get('followup') === 'saved' ? '<p class="notice" role="status">Follow-up saved.</p>' : ''}
@@ -613,7 +640,7 @@ button:disabled { opacity: .65; cursor: wait; }
     feedback.textContent = message;
     feedback.hidden = !message;
   }
-  async function loadQueue(url, pushHistory) {
+  async function loadQueue(url, pushHistory, preserveEdits = false) {
     pendingFilter?.abort();
     const controller = new AbortController();
     pendingFilter = controller;
@@ -623,7 +650,19 @@ button:disabled { opacity: .65; cursor: wait; }
       if (!response.ok) throw Error();
       const data = await response.json();
       if (controller.signal.aborted) return;
-      resultsPanel.innerHTML = data.results;
+      const updated = document.createElement('template');
+      updated.innerHTML = data.results;
+      if (preserveEdits) {
+        const dirtyCards = new Map([...resultsPanel.querySelectorAll('[data-lead-id][data-dirty]')]
+          .map(card => [card.dataset.leadId, card]));
+        for (const card of updated.content.querySelectorAll('[data-lead-id]')) {
+          const dirty = dirtyCards.get(card.dataset.leadId);
+          if (dirty) card.replaceWith(dirty);
+        }
+      }
+      resultsPanel.replaceChildren(updated.content);
+      if (data.page > 1) url.searchParams.set('page', data.page);
+      else url.searchParams.delete('page');
       filterForm.elements.q.value = data.search;
       filterForm.elements.status.value = data.status;
       for (const link of statusLinks) {
@@ -636,6 +675,8 @@ button:disabled { opacity: .65; cursor: wait; }
       }
       if (pushHistory && url.pathname + url.search !== location.pathname + location.search) {
         history.pushState(null, '', url.pathname + url.search + '#queue');
+      } else if (!pushHistory && url.pathname === location.pathname && url.search !== location.search) {
+        history.replaceState(null, '', url.pathname + url.search + (location.hash || '#queue'));
       }
       announce('');
     } catch {
@@ -658,6 +699,18 @@ button:disabled { opacity: .65; cursor: wait; }
     loadQueue(url, true);
   });
   addEventListener('popstate', () => loadQueue(new URL(location.href), false));
+  resultsPanel.addEventListener('click', async event => {
+    const link = event.target.closest('[data-queue-page]');
+    if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    await loadQueue(new URL(link.href), true);
+    resultsPanel.focus({preventScroll: true});
+    document.getElementById('queue-title').scrollIntoView({block: 'start'});
+  });
+  resultsPanel.addEventListener('input', event => {
+    const card = event.target.closest('[data-lead-id]');
+    if (card) card.dataset.dirty = 'true';
+  });
   resultsPanel.addEventListener('submit', async event => {
     const button = event.submitter;
     if (!button || !['approved', 'rejected'].includes(button.value)) return;
@@ -681,11 +734,7 @@ button:disabled { opacity: .65; cursor: wait; }
         currentCard.outerHTML = data.card;
       } else if (currentCard) {
         currentCard.remove();
-        const count = resultsPanel.querySelector('#visible-leads');
-        const visible = resultsPanel.querySelectorAll('[data-lead-id]').length;
-        count.dataset.count = visible;
-        count.textContent = visible + (visible === 1 ? ' lead' : ' leads');
-        if (!visible) resultsPanel.querySelector('.empty').hidden = false;
+        await loadQueue(new URL(location.href), false, true);
       }
       if (shouldRestoreFocus) resultsPanel.focus({preventScroll: true});
       announce(data.status === 'approved' ? 'Lead approved.' : 'Lead rejected.');
@@ -719,7 +768,7 @@ button:disabled { opacity: .65; cursor: wait; }
       const date = form.closest('details').querySelector('.followup-date');
       date.textContent = data.dateLabel ? ' · ' + data.dateLabel : '';
       if (filterForm.elements.status.value === 'due' && !data.isDue) {
-        await loadQueue(new URL(location.href), false);
+        await loadQueue(new URL(location.href), false, true);
       }
       announce('Follow-up saved.');
     } catch (error) {
