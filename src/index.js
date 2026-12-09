@@ -127,6 +127,25 @@ await env.DB.batch([
   env.DB.prepare(createDeliveryIndex),
 ]);
 const esc = escapeHtml;
+const statuses = new Map([
+  ['pending', 'Needs review'], ['approved', 'Approved'], ['rejected', 'Rejected'],
+  ['sent', 'Accepted by Resend'], ['sending', 'Send in progress or unconfirmed'],
+]);
+function renderLead(lead) {
+  const label = deliveryLabels.get(lead.delivery_event) || statuses.get(lead.status) || lead.status;
+  const review = lead.status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
+  const send = lead.status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
+  const editable = lead.status === 'pending' || lead.status === 'approved';
+  const id = esc(lead.id);
+  const draft = editable
+    ? '<details><summary>Review or edit email draft</summary><form method="post">' +
+      '<input type="hidden" name="id" value="' + id + '">' +
+      '<div class="field"><label for="draft-subject-' + id + '">Subject</label><input id="draft-subject-' + id + '" name="subject" maxlength="10000" required value="' + esc(lead.subject) + '"></div>' +
+      '<div class="field"><label for="draft-body-' + id + '">Message</label><textarea id="draft-body-' + id + '" name="body" rows="8" maxlength="10000" required>\n' + esc(lead.body) + '</textarea></div>' +
+      '<p class="meta">Save your changes before sending.</p><button class="secondary" name="action" value="edit_draft">Save draft</button></form></details>'
+    : '<details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>';
+  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(lead.status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + review + send + '</article>';
+}
 if (request.method === 'GET' && new URL(request.url).pathname === '/activity/opens') {
   return Response.json(await recentEmailOpens(env.DB), {headers: {'Cache-Control': 'no-store'}});
 }
@@ -204,15 +223,24 @@ const count=results.reduce((n,r)=>n+(r.meta?.changes||0),0);
 return Response.redirect(new URL('/?imported='+count+'&skipped='+(values.length-count),request.url),303);
 }
 if(action==='add'){const vals=['business','email','subject','body'].map(k=>String(f.get(k)||'').trim()); vals[1]=vals[1].toLowerCase(); if(vals.some(v=>!v||v.length>10000)||!/^\S+@\S+\.\S+$/.test(vals[1]))return new Response('Invalid lead',{status:400}); await env.DB.prepare('INSERT OR IGNORE INTO leads (business,email,subject,body) VALUES (?,?,?,?)').bind(...vals).run();}
-else if(['approved','rejected'].includes(action)){await env.DB.prepare("UPDATE leads SET status=? WHERE id=? AND status='pending'").bind(action,Number(f.get('id'))).run();}
+else if (action === 'approved' || action === 'rejected') {
+  const id = Number(f.get('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
+  const lead = await env.DB.prepare("UPDATE leads SET status=? WHERE id=? AND status='pending' RETURNING *")
+    .bind(action, id).first();
+  if (request.headers.get('X-Modevo-Review') === '1') {
+    return Response.json(lead ? {card: renderLead(lead), status: lead.status} : {error: 'This lead has already been reviewed.'},
+      {status: lead ? 200 : 409, headers: {'Cache-Control': 'no-store'}});
+  }
+  const redirect = new URL(request.url);
+  redirect.hash = 'queue';
+  return Response.redirect(redirect, 303);
+}
 return Response.redirect(new URL('/',request.url),303);
 }
 const params = new URL(request.url).searchParams;
 const search = (params.get('q') || '').trim().slice(0, 120);
-const statuses = new Map([
-  ['pending', 'Needs review'], ['approved', 'Approved'], ['rejected', 'Rejected'],
-  ['sent', 'Accepted by Resend'], ['sending', 'Send in progress or unconfirmed'],
-]);
+
 const status = statuses.has(params.get('status')) ? params.get('status') : '';
 const {results} = await env.DB.prepare(
   `SELECT leads.*, lead_messages.message_id,
@@ -223,7 +251,6 @@ const {results} = await env.DB.prepare(
   WHERE (? = '' OR status = ?) AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)
   ORDER BY leads.id DESC LIMIT 201`
 ).bind(status, status, search, search).all();
-const opens = await recentEmailOpens(env.DB);
 const smtpResult = params.get('smtp') || '';
 const smtpMessages = new Map([
   ['ok', 'Resend accepted the test email. Check the Roundcube inbox to confirm delivery.'],
@@ -253,24 +280,23 @@ const draftMessage = new Map([
   ['saved', 'Draft changes saved.'],
   ['unavailable', 'This draft can no longer be edited. Check its current status.'],
 ]).get(params.get('draft'));
-const queue = results.slice(0, 200).map(lead => {
-  const label = deliveryLabels.get(lead.delivery_event) || statuses.get(lead.status) || lead.status;
-  const review = lead.status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
-  const send = lead.status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
-  const editable = lead.status === 'pending' || lead.status === 'approved';
-  const id = esc(lead.id);
-  const draft = editable
-    ? '<details><summary>Review or edit email draft</summary><form method="post">' +
-      '<input type="hidden" name="id" value="' + id + '">' +
-      '<div class="field"><label for="draft-subject-' + id + '">Subject</label><input id="draft-subject-' + id + '" name="subject" maxlength="10000" required value="' + esc(lead.subject) + '"></div>' +
-      '<div class="field"><label for="draft-body-' + id + '">Message</label><textarea id="draft-body-' + id + '" name="body" rows="8" maxlength="10000" required>\n' + esc(lead.body) + '</textarea></div>' +
-      '<p class="meta">Save your changes before sending.</p><button class="secondary" name="action" value="edit_draft">Save draft</button></form></details>'
-    : '<details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>';
-  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(lead.status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + review + send + '</article>';
+const queue = results.slice(0, 200).map(renderLead).join('');
+const filterLinks = [['', 'All leads'], ...statuses].map(([value, label]) => {
+  const target = new URL('/', request.url);
+  if (search) target.searchParams.set('q', search);
+  if (value) target.searchParams.set('status', value);
+  return '<a href="' + esc(target.pathname + target.search + '#queue') + '" data-filter="' + value + '"' +
+    (status === value ? ' aria-current="true"' : '') + '>' + label + '</a>';
 }).join('');
-const filterOptions = [...statuses].map(([value, label]) =>
-  '<option value="' + value + '"' + (status === value ? ' selected' : '') + '>' + label + '</option>'
-).join('');
+const queueResults = '<p id="visible-leads" class="meta" data-count="' + Math.min(results.length, 200) +
+  '" data-overflow="' + (results.length > 200) + '">' + Math.min(results.length, 200) +
+  (results.length === 1 ? ' lead' : ' leads') + (results.length > 200 ? ' shown. Filter to narrow results.' : '') +
+  '</p><div class="lead-list">' + queue + '</div><p class="empty"' + (results.length ? ' hidden' : '') + '>' +
+  (search || status ? 'No leads match these filters.' : 'Add a prospect or import leads to start reviewing drafts.') + '</p>';
+if (request.headers.get('X-Modevo-Queue') === '1') {
+  return Response.json({results: queueResults, status, search}, {headers: {'Cache-Control': 'no-store'}});
+}
+const opens = await recentEmailOpens(env.DB);
 return new Response(`<!doctype html>
 <html lang="en">
 <head>
@@ -350,6 +376,13 @@ button[value=send_lead]:hover { background: #124c39; }
 aside button, details button { margin-top: .6rem; }
 .filters { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; padding: .75rem; background: #f4effc; border-radius: .75rem; }
 .filters .search { flex: 1 1 11rem; }
+.status-filters { margin: .95rem 0 .65rem; }
+.status-filters a { background: #f3edff; color: #4d3581; border: 1px solid #e0d6f4; border-radius: 999px; padding: .42rem .75rem; }
+.status-filters a:hover { background: #e9defc; }
+.status-filters a[aria-current=true] { background: var(--accent); color: white; border-color: var(--accent); }
+.status-filters a:focus-visible { outline-color: var(--focus); }
+#queue-results[aria-busy=true] { opacity: .72; }
+button:disabled { opacity: .65; cursor: wait; }
 .meta, .panel-copy { margin-top: .4rem; }
 .notice { margin-top: .7rem; border-left: 3px solid var(--accent); border-radius: .35rem; padding: .55rem .7rem; background: #efe8ff; }
 .empty { padding: 1.2rem 0; color: var(--sub); }
@@ -375,13 +408,14 @@ aside button, details button { margin-top: .6rem; }
   <h2 id="queue-title">Lead queue</h2><p class="meta">Daily target · 20 leads</p>
   ${env.RESEND_WEBHOOK_SECRET ? '' : '<p class="meta">Connect the Resend webhook to see delivery updates here.</p>'}
   ${sendMessage || draftMessage ? '<p class="notice" role="status">' + esc(sendMessage || draftMessage) + '</p>' : ''}
-  <form class="filters" method="get" action="/#queue" role="search">
+  <nav class="status-filters" aria-label="Filter leads by status">${filterLinks}</nav>
+  <form class="filters" id="lead-filter-form" method="get" action="/#queue" role="search">
+    <input type="hidden" name="status" id="lead-filter-status" value="${status}">
     <div class="search"><label for="q">Search leads</label><input type="search" name="q" id="q" maxlength="120" value="${esc(search)}" placeholder="Business, email, or subject"></div>
-    <div><label for="status">Status</label><select id="status" name="status"><option value="">All statuses</option>${filterOptions}</select></div>
-    <button class="secondary">Apply filters</button>${search || status ? '<a href="/#queue">Clear</a>' : ''}
+    <button class="secondary">Search</button>
   </form>
-  <p class="meta">${Math.min(results.length, 200)} ${results.length === 1 ? 'lead' : 'leads'}${results.length > 200 ? ' shown. Filter to narrow results.' : ''}</p>
-  <div class="lead-list">${queue || '<p class="empty">' + (search || status ? 'No leads match these filters.' : 'Add a prospect or import leads to start reviewing drafts.') + '</p>'}</div>
+  <p id="queue-feedback" class="notice" role="status" hidden></p>
+  <div id="queue-results" tabindex="-1">${queueResults}</div>
 </section>
 <aside aria-label="Lead and email tools">
 <section id="email-activity" aria-labelledby="activity-title">
@@ -415,6 +449,99 @@ aside button, details button { margin-top: .6rem; }
 </aside>
 </main>
 <script>
+  const filterForm = document.getElementById('lead-filter-form');
+  const resultsPanel = document.getElementById('queue-results');
+  const feedback = document.getElementById('queue-feedback');
+  const statusLinks = [...document.querySelectorAll('[data-filter]')];
+  let pendingFilter;
+  function announce(message) {
+    feedback.textContent = message;
+    feedback.hidden = !message;
+  }
+  async function loadQueue(url, pushHistory) {
+    pendingFilter?.abort();
+    const controller = new AbortController();
+    pendingFilter = controller;
+    resultsPanel.setAttribute('aria-busy', 'true');
+    try {
+      const response = await fetch(url, {headers: {'X-Modevo-Queue': '1'}, signal: controller.signal});
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (controller.signal.aborted) return;
+      resultsPanel.innerHTML = data.results;
+      filterForm.elements.q.value = data.search;
+      filterForm.elements.status.value = data.status;
+      for (const link of statusLinks) {
+        const target = new URL('/', location.href);
+        if (data.search) target.searchParams.set('q', data.search);
+        if (link.dataset.filter) target.searchParams.set('status', link.dataset.filter);
+        link.href = target.pathname + target.search + '#queue';
+        if (link.dataset.filter === data.status) link.setAttribute('aria-current', 'true');
+        else link.removeAttribute('aria-current');
+      }
+      if (pushHistory && url.pathname + url.search !== location.pathname + location.search) {
+        history.pushState(null, '', url.pathname + url.search + '#queue');
+      }
+      announce('');
+    } catch {
+      if (!controller.signal.aborted) announce('Could not load this filter. Try again.');
+    } finally {
+      if (pendingFilter === controller) resultsPanel.removeAttribute('aria-busy');
+    }
+  }
+  for (const link of statusLinks) {
+    link.addEventListener('click', event => {
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      loadQueue(new URL(link.href), true);
+    });
+  }
+  filterForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const url = new URL('/', location.href);
+    for (const [key, value] of new FormData(filterForm)) if (value) url.searchParams.set(key, value);
+    loadQueue(url, true);
+  });
+  addEventListener('popstate', () => loadQueue(new URL(location.href), false));
+  resultsPanel.addEventListener('submit', async event => {
+    const button = event.submitter;
+    if (!button || !['approved', 'rejected'].includes(button.value)) return;
+    event.preventDefault();
+    const form = event.target;
+    if (form.dataset.saving) return;
+    const card = form.closest('[data-lead-id]');
+    const formData = new FormData(form);
+    formData.set('action', button.value);
+    form.dataset.saving = 'true';
+    for (const control of form.querySelectorAll('button')) control.disabled = true;
+    try {
+      const response = await fetch(location.href, {method: 'POST', headers: {'X-Modevo-Review': '1'}, body: formData});
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || 'Could not update this lead. Try again.');
+      const currentCard = [...resultsPanel.querySelectorAll('[data-lead-id]')]
+        .find(item => item.dataset.leadId === card.dataset.leadId);
+      const shouldRestoreFocus = currentCard === card && document.activeElement === document.body;
+      const activeFilter = filterForm.elements.status.value;
+      if (currentCard && (!activeFilter || activeFilter === data.status)) {
+        currentCard.outerHTML = data.card;
+      } else if (currentCard) {
+        currentCard.remove();
+        const count = resultsPanel.querySelector('#visible-leads');
+        const visible = resultsPanel.querySelectorAll('[data-lead-id]').length;
+        count.dataset.count = visible;
+        count.textContent = visible + (visible === 1 ? ' lead' : ' leads');
+        if (!visible) resultsPanel.querySelector('.empty').hidden = false;
+      }
+      if (shouldRestoreFocus) resultsPanel.focus({preventScroll: true});
+      announce(data.status === 'approved' ? 'Lead approved.' : 'Lead rejected.');
+    } catch (error) {
+      announce(error instanceof SyntaxError ? 'Could not update this lead. Try again.' : error.message);
+    } finally {
+      delete form.dataset.saving;
+      for (const control of form.querySelectorAll('button')) control.disabled = false;
+    }
+  });
+
   const notices = document.getElementById('open-notices');
   let lastOpens;
   async function refreshEmailActivity() {
