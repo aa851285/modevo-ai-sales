@@ -159,7 +159,7 @@ const queue = results.slice(0, 200).map(lead => {
       '<div class="field"><label for="draft-body-' + id + '">Message</label><textarea id="draft-body-' + id + '" name="body" rows="8" maxlength="10000" required>\n' + esc(lead.body) + '</textarea></div>' +
       '<p class="meta">Save your changes before sending.</p><button class="secondary" name="action" value="edit_draft">Save draft</button></form></details>'
     : '<details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>';
-  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + review + send + '</article>';
+  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(lead.status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + review + send + '</article>';
 }).join('');
 const filterOptions = [...statuses].map(([value, label]) =>
   '<option value="' + value + '"' + (status === value ? ' selected' : '') + '>' + label + '</option>'
@@ -171,26 +171,91 @@ return new Response(`<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Modevo Sales</title>
 <style>
-:root{color-scheme:light;--ink:#17243b;--sub:#455672;--line:#d4dce8;--paper:#fff;--canvas:#edf2f8;--accent:#1749a5;--focus:#164ac0}
-*{box-sizing:border-box} body{margin:0;background:var(--canvas);color:var(--ink);font:1rem/1.5 system-ui,sans-serif}
-a{color:var(--accent)} a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
-header{background:#162640;color:white} .wrap{width:min(1180px,calc(100% - 2rem));margin-inline:auto}
-.top{padding:1.7rem 0 1.4rem;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem}
-h1,h2,h3,p{margin:0}h1{font-size:clamp(1.65rem,4vw,2.4rem);letter-spacing:-.035em}h2{font-size:1.25rem;letter-spacing:-.02em}h3{font-size:1.05rem}
-nav{display:flex;flex-wrap:wrap;gap:.75rem 1.15rem}nav a{color:#e7efff;text-underline-offset:.24em}
-main{display:grid;grid-template-columns:minmax(0,1fr) minmax(16rem,22rem);gap:1.25rem;align-items:start;padding-block:1.35rem 2rem}
-section,.lead{min-width:0;background:var(--paper);border:1px solid var(--line);border-radius:1rem;padding:1.2rem}
-aside{display:grid;gap:1rem}.lead-list{display:grid;gap:.8rem;margin-top:1rem}.lead{background:#f8faff}
-.lead-header,.actions{display:flex;gap:.6rem 1rem;flex-wrap:wrap;align-items:start}.lead-header{justify-content:space-between}
-.recipient,.meta,.panel-copy{color:var(--sub);overflow-wrap:anywhere}.subject{margin:.8rem 0 .4rem;font-weight:650;overflow-wrap:anywhere}
-.badge{color:#273e6c;background:#e4edfb;border-radius:10rem;padding:.18rem .65rem;font-size:.85rem;font-weight:650}
-details{border-top:1px solid var(--line);padding-top:.55rem}summary{cursor:pointer;color:var(--accent);font-weight:600}.draft{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.6rem}
-form{margin-top:.75rem}label{display:block;font-weight:600;margin-bottom:.25rem}
-input:not([type=hidden]),select,textarea{display:block;width:100%;border:1px solid #8c9cb3;border-radius:.5rem;padding:.55rem .65rem;font:inherit;color:inherit;background:white}
-textarea{resize:vertical}.field+.field{margin-top:.6rem} button{border:1px solid var(--accent);border-radius:.5rem;padding:.5rem .8rem;min-height:2.65rem;font:inherit;font-weight:650;cursor:pointer;background:var(--accent);color:white}
-button.secondary{background:white;color:var(--accent)} aside button{margin-top:.55rem}.filters{display:flex;flex-wrap:wrap;gap:.55rem;align-items:end}.filters .search{flex:1 1 11rem}
-.meta,.panel-copy{margin-top:.35rem}.notice{margin-top:.7rem;border-left:3px solid var(--accent);padding:.45rem .65rem;background:#edf4ff}.empty{padding:1.2rem 0;color:var(--sub)}
-@media(max-width:760px){main{grid-template-columns:1fr}.filters .search{flex-basis:100%}}
+:root {
+  color-scheme: light;
+  --ink: #231840;
+  --sub: #514867;
+  --line: #ded7ee;
+  --paper: #fff;
+  --accent: #5832b3;
+  --focus: #693bd3;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: radial-gradient(ellipse at 0 12rem, #ede3ff 0, transparent 38rem),
+              radial-gradient(ellipse at 100% 20rem, #ffe8df 0, transparent 36rem), #f8f6fc;
+  color: var(--ink);
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+a { color: var(--accent); text-underline-offset: .22em; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+header {
+  background: radial-gradient(ellipse at 96% -42%, #e05e62 0, transparent 50%),
+              linear-gradient(110deg, #241047, #462078 58%, #65275e);
+  color: white;
+  border-bottom: 4px solid #efa175;
+}
+.wrap { width: min(1180px, calc(100% - 2rem)); margin-inline: auto; }
+.top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding-block: 2.05rem; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: clamp(1.9rem, 4vw, 2.8rem); font-weight: 780; letter-spacing: -.06em; line-height: 1.08; }
+h2 { font-size: 1.35rem; line-height: 1.25; letter-spacing: -.035em; }
+h3 { font-size: 1.12rem; letter-spacing: -.02em; overflow-wrap: anywhere; }
+nav { display: flex; flex-wrap: wrap; gap: .45rem; }
+nav a { color: white; padding: .45rem .75rem; border-radius: .6rem; font-size: .9rem; font-weight: 650; text-decoration: none; }
+nav a:hover, nav a:focus-visible { background: #ffffff25; text-decoration: underline; outline-color: #ffd4bd; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(16rem, 21rem); gap: 1.25rem; align-items: start; padding-block: 1.55rem 2.4rem; }
+section, .lead { min-width: 0; border: 1px solid var(--line); border-radius: 1rem; padding: 1.2rem; }
+section { background: var(--paper); box-shadow: 0 .5rem 1.4rem #3320520a; }
+#queue { border-top: 4px solid #8055d9; }
+aside { display: grid; gap: 1rem; min-width: 0; }
+#add { border-top: 4px solid #8e63d7; }
+#email { border-top: 4px solid #6b9cef; }
+#booking { background: linear-gradient(135deg, #fff7f2, #fff0e8); border-color: #edc9b9; border-top: 4px solid #df815e; }
+#booking a { color: #713328; font-weight: 650; }
+.lead-list { display: grid; gap: .85rem; margin-top: .85rem; }
+.lead { background: linear-gradient(135deg, #faf7ff, #fff 64%); border-left: 3px solid #c5aceb; }
+.lead-header, .actions { display: flex; gap: .65rem .9rem; flex-wrap: wrap; align-items: start; }
+.lead-header { justify-content: space-between; }
+.lead-header > div { min-width: 0; }
+.recipient, .meta, .panel-copy { color: var(--sub); overflow-wrap: anywhere; }
+.subject { margin: .8rem 0 .5rem; font-weight: 700; overflow-wrap: anywhere; }
+.badge { color: #453463; background: #eee8f8; border-radius: 10rem; padding: .18rem .65rem; font-size: .8rem; font-weight: 720; }
+.badge[data-status=pending] { color: #713b12; background: #ffe8cc; }
+.badge[data-status=approved] { color: #145c44; background: #d7f5e8; }
+.badge[data-status=sent] { color: #1c4f8a; background: #dcecff; }
+.badge[data-status=rejected] { color: #823345; background: #ffe4ea; }
+details { border-top: 1px solid var(--line); padding-top: .6rem; }
+summary { cursor: pointer; color: var(--accent); font-weight: 670; }
+.draft { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .65rem; }
+form { margin-top: .8rem; }
+label { display: block; font-size: .9rem; font-weight: 680; margin-bottom: .24rem; }
+input:not([type=hidden]), select, textarea { display: block; width: 100%; border: 1px solid #a99bbf; border-radius: .55rem; padding: .56rem .65rem; font: inherit; color: inherit; background: white; }
+textarea { resize: vertical; }
+.field + .field { margin-top: .65rem; }
+button { border: 1px solid var(--accent); border-radius: .6rem; padding: .5rem .85rem; min-height: 2.65rem; font: inherit; font-weight: 700; cursor: pointer; background: var(--accent); color: white; }
+button:hover { background: #47258f; }
+button.secondary { background: #fff; color: var(--accent); }
+button.secondary:hover { background: #f1ebff; }
+button[value=send_lead] { background: #176249; border-color: #176249; }
+button[value=send_lead]:hover { background: #124c39; }
+aside button, details button { margin-top: .6rem; }
+.filters { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; padding: .75rem; background: #f4effc; border-radius: .75rem; }
+.filters .search { flex: 1 1 11rem; }
+.meta, .panel-copy { margin-top: .4rem; }
+.notice { margin-top: .7rem; border-left: 3px solid var(--accent); border-radius: .35rem; padding: .55rem .7rem; background: #efe8ff; }
+.empty { padding: 1.2rem 0; color: var(--sub); }
+@media (max-width: 760px) {
+  main { grid-template-columns: 1fr; }
+  .filters .search { flex-basis: 100%; }
+  .top { padding-block: 1.25rem; }
+}
+@media (max-width: 400px) {
+  .wrap { width: calc(100% - 1.25rem); }
+  section, .lead { padding: .85rem; }
+  nav a { padding-inline: .45rem; }
+}
 </style>
 </head>
 <body>
@@ -218,7 +283,7 @@ button.secondary{background:white;color:var(--accent)} aside button{margin-top:.
     <button>Add lead</button>
   </form>
 </section>
-<section aria-labelledby="booking-title">
+<section id="booking" aria-labelledby="booking-title">
   <h2 id="booking-title">Discovery calls</h2>
   <p class="panel-copy"><a href="https://calendar.app.google/UvNLeAtEVs6x4uFPA" target="_blank" rel="noopener noreferrer">Open Google Calendar booking page</a></p>
 </section>
