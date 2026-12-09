@@ -27,9 +27,10 @@ try {
       subject: 'Modevo email API test',
       text: 'Resend is working.',
     }),
-    redirect: 'error',
+    redirect: 'manual',
     signal: controller.signal,
   });
+  if (upstream.status >= 300 && upstream.status < 400) return result('redirect');
   if (!upstream.ok) return result(String(upstream.status));
   const data = await upstream.json().catch(error => {
     if (error instanceof SyntaxError) return null;
@@ -65,6 +66,7 @@ const smtpMessages = new Map([
   ['429', 'Resend rate limited the request. Try again shortly.'],
   ['timeout', 'Resend did not respond within 15 seconds. Check the Resend dashboard before retrying.'],
   ['connection', 'Cloudflare could not connect to Resend. Check the Resend service status.'],
+  ['redirect', 'Resend returned a redirect. Check the API endpoint before retrying.'],
   ['unexpected', 'Resend returned an unexpected response. Check the Resend dashboard.'],
 ]);
 const smtpMessage = smtpMessages.get(smtpResult) ??
