@@ -63,17 +63,31 @@ const escapeHtml = value => String(value).replace(/[&<>"']/g, char =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char]));
 const bookingUrl = 'https://calendar.app.google/UvNLeAtEVs6x4uFPA';
 
-async function recentEmailOpens(db) {
+const initialActivityLimit = 5;
+const maxActivityLimit = 100;
+const activityTime = new Intl.DateTimeFormat('en-PK', {
+  timeZone: 'Asia/Karachi', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+});
+
+async function recentEmailOpens(db, limit = initialActivityLimit) {
   const {results} = await db.prepare(`
-    SELECT leads.business, MIN(delivery_events.occurred_at) AS opened_at
+    SELECT leads.business, leads.email, MIN(delivery_events.occurred_at) AS opened_at
     FROM delivery_events
     JOIN lead_messages ON lead_messages.message_id = delivery_events.message_id
     JOIN leads ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
     WHERE delivery_events.event_type = 'email.opened'
-    GROUP BY lead_messages.message_id, leads.business
-    ORDER BY opened_at DESC, lead_messages.message_id DESC LIMIT 10
-  `).all();
-  return results;
+    GROUP BY lead_messages.message_id, leads.business, leads.email
+    ORDER BY opened_at DESC, lead_messages.message_id DESC LIMIT ?
+  `).bind(limit + 1).all();
+  const html = results.length
+    ? '<ul>' + results.slice(0, limit).map(open => {
+      const time = new Date(open.opened_at);
+      return '<li><div><a href="/?q=' + encodeURIComponent(open.email) + '#queue">' +
+        escapeHtml(open.business) + '</a><span class="activity-label">Email open recorded</span></div>' +
+        '<time datetime="' + time.toISOString() + '">' + escapeHtml(activityTime.format(time)) + '</time></li>';
+    }).join('') + '</ul>'
+    : '<p class="panel-copy">No email opens recorded yet.</p>';
+  return {html, hasMore: results.length > limit && limit < maxActivityLimit};
 }
 
 async function sendEmail(apiKey, {to, subject, text}, idempotencyKey) {
@@ -142,12 +156,15 @@ function renderLead(lead) {
       '<input type="hidden" name="id" value="' + id + '">' +
       '<div class="field"><label for="draft-subject-' + id + '">Subject</label><input id="draft-subject-' + id + '" name="subject" maxlength="10000" required value="' + esc(lead.subject) + '"></div>' +
       '<div class="field"><label for="draft-body-' + id + '">Message</label><textarea id="draft-body-' + id + '" name="body" rows="8" maxlength="10000" required>\n' + esc(lead.body) + '</textarea></div>' +
-      '<p class="meta">Save your changes before sending.</p><button class="secondary" name="action" value="edit_draft">Save draft</button></form></details>'
+      '<p class="meta">Save your changes before sending.</p><div class="actions"><button class="secondary" name="action" value="edit_draft">Save draft</button>' +
+      '<button type="button" class="secondary" data-insert-booking hidden>Add booking link</button></div></form></details>'
     : '<details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>';
   return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(lead.status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + review + send + '</article>';
 }
 if (request.method === 'GET' && new URL(request.url).pathname === '/activity/opens') {
-  return Response.json(await recentEmailOpens(env.DB), {headers: {'Cache-Control': 'no-store'}});
+  const requested = Number(new URL(request.url).searchParams.get('limit'));
+  const limit = Number.isSafeInteger(requested) ? Math.min(maxActivityLimit, Math.max(initialActivityLimit, requested)) : initialActivityLimit;
+  return Response.json(await recentEmailOpens(env.DB, limit), {headers: {'Cache-Control': 'no-store'}});
 }
 if(request.method==='POST'){
 if(request.headers.get('Origin')!==new URL(request.url).origin)return new Response('Forbidden',{status:403});
@@ -401,7 +418,20 @@ button:disabled { opacity: .65; cursor: wait; }
 .notice { margin-top: .65rem; border-left: 3px solid var(--accent); border-radius: .35rem; padding: .5rem .68rem; background: #e4f3e9; }
 .empty { padding: 1rem 0; color: var(--sub); }
 #open-notices ul { list-style: none; margin: .65rem 0 0; padding: 0; }
-#open-notices li { margin-top: .4rem; padding: .5rem .65rem; background: #f8fdf9; border-radius: .45rem; overflow-wrap: anywhere; font-size: .91rem; }
+#open-notices li {
+  display: flex; justify-content: space-between; align-items: baseline; gap: .4rem .8rem; flex-wrap: wrap;
+  margin-top: .42rem; padding: .55rem .65rem; background: #f8fdf9; border: 1px solid #dcece3;
+  border-radius: .5rem; overflow-wrap: anywhere; font-size: .9rem;
+}
+#open-notices li > div { min-width: 0; }
+#open-notices li a { font-weight: 750; text-decoration: none; }
+#open-notices li a:hover { text-decoration: underline; }
+#open-notices time, .activity-label { color: var(--sub); font-size: .78rem; }
+.activity-label { display: block; }
+.activity-actions, .booking-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .8rem; }
+.activity-actions button, .booking-actions button { font-size: .86rem; min-height: 2.3rem; }
+.booking-actions { margin-top: .6rem; }
+.booking-actions a { text-decoration: underline; }
 @media (max-width: 800px) {
   main { grid-template-columns: 1fr; }
   .top { align-items: start; }
@@ -443,15 +473,23 @@ button:disabled { opacity: .65; cursor: wait; }
 <aside aria-label="Lead and email tools">
 <section id="email-activity" aria-labelledby="activity-title">
   <h2 id="activity-title">Email activity</h2>
-  <div id="open-notices" aria-live="polite">
-    ${opens.length
-      ? '<ul>' + opens.map(open => '<li><strong>' + esc(open.business) + '</strong> · Email open recorded</li>').join('') + '</ul>'
-      : '<p class="panel-copy">No email opens recorded yet.</p>'}
+  <p class="panel-copy">Recent opens · Pakistan time</p>
+  <div id="open-notices" aria-live="polite">${opens.html}</div>
+  <div class="activity-actions">
+    <button type="button" class="secondary" id="show-more-opens" aria-controls="open-notices" hidden>Show more</button>
+    <button type="button" class="secondary" id="show-fewer-opens" aria-controls="open-notices" hidden>Show less</button>
   </div>
+  <p class="meta" id="activity-feedback" role="status" hidden></p>
 </section>
 <section id="booking" aria-labelledby="booking-title">
   <h2 id="booking-title">Discovery calls</h2>
-  <p class="panel-copy"><a href="https://calendar.app.google/UvNLeAtEVs6x4uFPA" target="_blank" rel="noopener noreferrer">Open Google Calendar booking page</a></p>
+  <p class="panel-copy">Share the booking page with clients. Confirmed meetings appear in your Google Calendar.</p>
+  <div class="booking-actions">
+    <a href="${bookingUrl}" id="client-booking-link" target="_blank" rel="noopener noreferrer">Preview client booking page</a>
+    <a href="https://calendar.google.com/calendar/" target="_blank" rel="noopener noreferrer">View my calendar</a>
+    <button type="button" class="secondary" id="copy-booking-link" hidden>Copy booking link</button>
+  </div>
+  <p class="meta" id="booking-feedback" role="status" hidden></p>
 </section>
 <section id="add">
   <h2>Add prospect</h2>
@@ -566,38 +604,91 @@ button:disabled { opacity: .65; cursor: wait; }
   });
 
   const notices = document.getElementById('open-notices');
-  let lastOpens;
-  async function refreshEmailActivity() {
-    if (document.hidden) return;
+  const showMore = document.getElementById('show-more-opens');
+  const showFewer = document.getElementById('show-fewer-opens');
+  const activityFeedback = document.getElementById('activity-feedback');
+  const firstActivityPage = ${initialActivityLimit};
+  let activityLimit = firstActivityPage;
+  let activityRequest;
+  let lastActivity = notices.innerHTML;
+  showMore.hidden = ${!opens.hasMore};
+
+  async function refreshEmailActivity(limit = activityLimit, manual = false) {
+    if (!manual && (document.hidden || activityRequest)) return;
+    activityRequest?.abort();
+    const controller = new AbortController();
+    activityRequest = controller;
+    if (manual) {
+      showMore.disabled = showFewer.disabled = true;
+      activityFeedback.hidden = true;
+    }
     try {
-      const response = await fetch('/activity/opens', {cache: 'no-store'});
-      if (!response.ok) return;
-      const opens = await response.json();
-      const snapshot = JSON.stringify(opens);
-      if (snapshot === lastOpens) return;
-      lastOpens = snapshot;
-      if (!opens.length) {
-        const empty = document.createElement('p');
-        empty.className = 'panel-copy';
-        empty.textContent = 'No email opens recorded yet.';
-        notices.replaceChildren(empty);
-        return;
+      const response = await fetch('/activity/opens?limit=' + limit, {cache: 'no-store', signal: controller.signal});
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (controller.signal.aborted) return;
+      if (data.html !== lastActivity) {
+        notices.innerHTML = data.html;
+        lastActivity = data.html;
       }
-      const list = document.createElement('ul');
-      for (const open of opens) {
-        const item = document.createElement('li');
-        const business = document.createElement('strong');
-        business.textContent = open.business;
-        item.append(business, ' · Email open recorded · ' + new Date(open.opened_at).toLocaleString());
-        list.append(item);
-      }
-      notices.replaceChildren(list);
+      activityLimit = limit;
+      showMore.hidden = !data.hasMore;
+      showFewer.hidden = limit === firstActivityPage;
     } catch {
-      // Keep the last activity visible if a refresh fails.
+      if (manual && !controller.signal.aborted) {
+        activityFeedback.textContent = 'Could not load email activity. Try again.';
+        activityFeedback.hidden = false;
+      }
+    } finally {
+      if (activityRequest === controller) {
+        activityRequest = null;
+        showMore.disabled = showFewer.disabled = false;
+      }
     }
   }
-  refreshEmailActivity();
+  showMore.addEventListener('click', () => refreshEmailActivity(Math.min(${maxActivityLimit}, activityLimit + 10), true));
+  showFewer.addEventListener('click', () => refreshEmailActivity(firstActivityPage, true));
   setInterval(refreshEmailActivity, 30000);
+
+  const clientBookingLink = document.getElementById('client-booking-link').href;
+  const bookingFeedback = document.getElementById('booking-feedback');
+  const copyBookingLink = document.getElementById('copy-booking-link');
+  copyBookingLink.hidden = !navigator.clipboard;
+  copyBookingLink.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(clientBookingLink);
+      bookingFeedback.textContent = 'Booking link copied.';
+    } catch {
+      bookingFeedback.textContent = 'Copy failed. You can copy the address from the booking page.';
+    }
+    bookingFeedback.hidden = false;
+  });
+  function enableBookingButtons() {
+    for (const button of resultsPanel.querySelectorAll('[data-insert-booking][hidden]')) button.hidden = false;
+  }
+  enableBookingButtons();
+  new MutationObserver(enableBookingButtons).observe(resultsPanel, {childList: true, subtree: true});
+  resultsPanel.addEventListener('click', event => {
+    const button = event.target.closest('[data-insert-booking]');
+    if (!button) return;
+    const message = button.form.elements.body;
+    if (message.value.includes(clientBookingLink)) {
+      announce('This draft already includes the booking link.');
+      return;
+    }
+    const line = 'If you would rather talk, you can book a discovery call: ' + clientBookingLink;
+    const body = message.value.trimEnd();
+    const signature = /(?:^|\\n)Modevo Design\\s*\\nPlano, TX/.exec(body);
+    const at = signature ? signature.index : body.length;
+    const next = [body.slice(0, at).trimEnd(), line, body.slice(at).trimStart()].filter(Boolean).join('\\n\\n');
+    if (next.length > message.maxLength) {
+      announce('Shorten the draft before adding the booking link.');
+      return;
+    }
+    message.value = next;
+    message.focus({preventScroll: true});
+    announce('Booking link inserted. Save the draft before sending.');
+  });
 </script>
 </body>
 </html>`, {headers});
