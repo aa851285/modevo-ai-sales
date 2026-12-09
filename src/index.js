@@ -1,3 +1,32 @@
+async function sendEmail(apiKey, {to, subject, text}, idempotencyKey) {
+const controller = new AbortController();
+const timeout = setTimeout(() => controller.abort(), 15000);
+try {
+  const upstream = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Authorization': 'Bearer ' + apiKey,
+      'Content-Type': 'application/json',
+      ...(idempotencyKey ? {'Idempotency-Key': idempotencyKey} : {}),
+    },
+    body: JSON.stringify({from: 'Modevo Sales <info@modevodesign.com>', to: [to], subject, text}),
+    redirect: 'manual',
+    signal: controller.signal,
+  });
+  if (upstream.status >= 300 && upstream.status < 400) return 'redirect';
+  if (!upstream.ok) return String(upstream.status);
+  const data = await upstream.json().catch(error => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  });
+  return typeof data?.id === 'string' && data.id ? 'ok' : 'unexpected';
+} catch {
+  return controller.signal.aborted ? 'timeout' : 'connection';
+} finally {
+  clearTimeout(timeout);
+}
+}
+
 export default { async fetch(request, env) {
 const headers={'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','x-frame-options':'DENY'};
 if(!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length<16) return new Response('Setup required: configure ADMIN_PASSWORD secret (16+ characters).',{status:503});
@@ -10,38 +39,39 @@ if(request.method==='POST'){
 if(request.headers.get('Origin')!==new URL(request.url).origin)return new Response('Forbidden',{status:403});
 const f=await request.formData(); const action=f.get('action');
 if(action==='smtp_test'){
-const result = code => Response.redirect(new URL('/?smtp=' + code, request.url), 303);
-if (!env.RESEND_API_KEY?.trim()) return result('missing-key');
-const controller = new AbortController();
-const timeout = setTimeout(() => controller.abort(), 15000);
-try {
-  const upstream = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      'Authorization': 'Bearer ' + env.RESEND_API_KEY.trim(),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      from: 'Modevo Sales <info@modevodesign.com>',
-      to: ['info@modevodesign.com'],
-      subject: 'Modevo email API test',
-      text: 'Resend is working.',
-    }),
-    redirect: 'manual',
-    signal: controller.signal,
-  });
-  if (upstream.status >= 300 && upstream.status < 400) return result('redirect');
-  if (!upstream.ok) return result(String(upstream.status));
-  const data = await upstream.json().catch(error => {
-    if (error instanceof SyntaxError) return null;
-    throw error;
-  });
-  return result(typeof data?.id === 'string' && data.id ? 'ok' : 'unexpected');
-} catch {
-  return result(controller.signal.aborted ? 'timeout' : 'connection');
-} finally {
-  clearTimeout(timeout);
+  const apiKey = env.RESEND_API_KEY?.trim();
+  const result = apiKey ? await sendEmail(apiKey, {
+    to: 'info@modevodesign.com',
+    subject: 'Modevo email API test',
+    text: 'Resend is working.',
+  }) : 'missing-key';
+  return Response.redirect(new URL('/?smtp=' + result, request.url), 303);
 }
+if(action==='send_lead'){
+  const result = code => Response.redirect(new URL('/?send=' + code + '#queue', request.url), 303);
+  const id = Number(f.get('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400});
+  const apiKey = env.RESEND_API_KEY?.trim();
+  if (!apiKey) return result('missing-key');
+  const lead = await env.DB.prepare(
+    "UPDATE leads SET status='sending' WHERE id=? AND status='approved' RETURNING email, subject, body"
+  ).bind(id).first();
+  if (!lead) return result('unavailable');
+
+  const outcome = await sendEmail(apiKey, {
+    to: lead.email,
+    subject: lead.subject,
+    text: lead.body,
+  }, 'modevo-lead-' + id);
+  if (outcome === 'ok') {
+    await env.DB.prepare("UPDATE leads SET status='sent' WHERE id=? AND status='sending'").bind(id).run();
+    return result('ok');
+  }
+  if (/^4[0-9]{2}$/.test(outcome) && outcome !== '408' && outcome !== '409') {
+    await env.DB.prepare("UPDATE leads SET status='approved' WHERE id=? AND status='sending'").bind(id).run();
+    return result(outcome);
+  }
+  return result('unconfirmed');
 }
 if(action==='bulk_import'){
 let rows;try{rows=JSON.parse(String(f.get('leads')||''))}catch{return new Response('Invalid JSON',{status:400})}
@@ -60,6 +90,7 @@ const params = new URL(request.url).searchParams;
 const search = (params.get('q') || '').trim().slice(0, 120);
 const statuses = new Map([
   ['pending', 'Needs review'], ['approved', 'Approved'], ['rejected', 'Rejected'],
+  ['sent', 'Accepted by Resend'], ['sending', 'Send in progress or unconfirmed'],
 ]);
 const status = statuses.has(params.get('status')) ? params.get('status') : '';
 const {results} = await env.DB.prepare(
@@ -81,10 +112,20 @@ const smtpMessage = smtpMessages.get(smtpResult) ??
   (/^[45][0-9]{2}$/.test(smtpResult) ? 'Resend returned HTTP ' + smtpResult + '. Check the Resend dashboard.' : '');
 
 const bulkImport = '<section><h2>Bulk import leads</h2><p>Paste a JSON array containing business, email, subject and body. Duplicate email addresses are skipped.</p>'+ (new URL(request.url).searchParams.has('imported')?'<p>Imported: '+esc(new URL(request.url).searchParams.get('imported'))+' · Skipped: '+esc(new URL(request.url).searchParams.get('skipped'))+'</p>':'') +'<form method="post"><textarea name="leads" rows="8" placeholder="Paste lead JSON here" required></textarea><button name="action" value="bulk_import">Import leads</button></form></secti';
+const sendResult = params.get('send');
+const sendMessages = new Map([
+  ['ok', 'Resend accepted the lead email. Check Resend for delivery status.'],
+  ['missing-key', 'Cloudflare is missing the RESEND_API_KEY secret.'],
+  ['unavailable', 'This draft is no longer available to send. Check its current status.'],
+  ['unconfirmed', 'Resend acceptance could not be confirmed. Check Resend for this recipient before attempting to send again.'],
+]);
+const sendMessage = sendMessages.get(sendResult) ??
+  (/^4[0-9]{2}$/.test(sendResult ?? '') ? 'Resend declined the send (HTTP ' + sendResult + '). The draft is still approved.' : '');
 const queue = results.slice(0, 200).map(lead => {
   const label = statuses.get(lead.status) || lead.status;
   const review = lead.status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
-  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p><details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>' + review + '</article>';
+  const send = lead.status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
+  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p><details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>' + review + send + '</article>';
 }).join('');
 const filterOptions = [...statuses].map(([value, label]) =>
   '<option value="' + value + '"' + (status === value ? ' selected' : '') + '>' + label + '</option>'
@@ -123,6 +164,7 @@ button.secondary{background:white;color:var(--accent)} aside button{margin-top:.
 <main class="wrap">
 <section id="queue" aria-labelledby="queue-title">
   <h2 id="queue-title">Lead queue</h2><p class="meta">Daily target · 20 leads</p>
+  ${sendMessage ? '<p class="notice" role="status">' + esc(sendMessage) + '</p>' : ''}
   <form class="filters" method="get" action="/#queue" role="search">
     <div class="search"><label for="q">Search leads</label><input type="search" name="q" id="q" maxlength="120" value="${esc(search)}" placeholder="Business, email, or subject"></div>
     <div><label for="status">Status</label><select id="status" name="status"><option value="">All statuses</option>${filterOptions}</select></div>
