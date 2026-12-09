@@ -45,7 +45,7 @@ async function receiveDeliveryEvent(request, env) {
 
   let event;
   try { event = JSON.parse(body); } catch { return new Response(null, {status: 400}); }
-  if (!deliveryLabels.has(event?.type)) return new Response(null, {status: 204});
+  if (!deliveryLabels.has(event?.type) && event?.type !== 'email.opened') return new Response(null, {status: 204});
   const messageId = event.data?.email_id;
   const occurredAt = Date.parse(event.created_at);
   if (typeof messageId !== 'string' || !messageId || messageId.length > 150 || !Number.isFinite(occurredAt)) {
@@ -59,6 +59,23 @@ async function receiveDeliveryEvent(request, env) {
   return new Response(null, {status: 204});
 }
 
+const escapeHtml = value => String(value).replace(/[&<>"']/g, char =>
+  ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char]));
+const bookingUrl = 'https://calendar.app.google/UvNLeAtEVs6x4uFPA';
+
+async function recentEmailOpens(db) {
+  const {results} = await db.prepare(`
+    SELECT leads.business, MIN(delivery_events.occurred_at) AS opened_at
+    FROM delivery_events
+    JOIN lead_messages ON lead_messages.message_id = delivery_events.message_id
+    JOIN leads ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
+    WHERE delivery_events.event_type = 'email.opened'
+    GROUP BY lead_messages.message_id, leads.business
+    ORDER BY opened_at DESC, lead_messages.message_id DESC LIMIT 10
+  `).all();
+  return results;
+}
+
 async function sendEmail(apiKey, {to, subject, text}, idempotencyKey) {
 const controller = new AbortController();
 const timeout = setTimeout(() => controller.abort(), 15000);
@@ -70,7 +87,15 @@ try {
       'Content-Type': 'application/json',
       ...(idempotencyKey ? {'Idempotency-Key': idempotencyKey} : {}),
     },
-    body: JSON.stringify({from: 'Modevo Sales <info@modevodesign.com>', to: [to], subject, text}),
+    body: JSON.stringify({
+      from: 'Modevo Sales <info@modevodesign.com>',
+      to: [to], subject, text,
+      ...(idempotencyKey ? {
+        html: '<div>' + escapeHtml(text)
+          .replaceAll(bookingUrl, '<a href="' + bookingUrl + '">' + bookingUrl + '</a>')
+          .replace(/\r?\n/g, '<br>') + '</div>',
+      } : {}),
+    }),
     redirect: 'manual',
     signal: controller.signal,
   });
@@ -101,7 +126,10 @@ await env.DB.batch([
   env.DB.prepare(createDeliveryEvents),
   env.DB.prepare(createDeliveryIndex),
 ]);
-const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const esc = escapeHtml;
+if (request.method === 'GET' && new URL(request.url).pathname === '/activity/opens') {
+  return Response.json(await recentEmailOpens(env.DB), {headers: {'Cache-Control': 'no-store'}});
+}
 if(request.method==='POST'){
 if(request.headers.get('Origin')!==new URL(request.url).origin)return new Response('Forbidden',{status:403});
 const f=await request.formData(); const action=f.get('action');
@@ -189,11 +217,13 @@ const status = statuses.has(params.get('status')) ? params.get('status') : '';
 const {results} = await env.DB.prepare(
   `SELECT leads.*, lead_messages.message_id,
     (SELECT event_type FROM delivery_events WHERE message_id = lead_messages.message_id
+      AND event_type <> 'email.opened'
       ORDER BY occurred_at DESC, event_id DESC LIMIT 1) AS delivery_event
   FROM leads LEFT JOIN lead_messages ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
   WHERE (? = '' OR status = ?) AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)
   ORDER BY leads.id DESC LIMIT 201`
 ).bind(status, status, search, search).all();
+const opens = await recentEmailOpens(env.DB);
 const smtpResult = params.get('smtp') || '';
 const smtpMessages = new Map([
   ['ok', 'Resend accepted the test email. Check the Roundcube inbox to confirm delivery.'],
@@ -323,6 +353,9 @@ aside button, details button { margin-top: .6rem; }
 .meta, .panel-copy { margin-top: .4rem; }
 .notice { margin-top: .7rem; border-left: 3px solid var(--accent); border-radius: .35rem; padding: .55rem .7rem; background: #efe8ff; }
 .empty { padding: 1.2rem 0; color: var(--sub); }
+#email-activity { border-top: 4px solid #40a78e; }
+#open-notices ul { list-style: none; margin: .7rem 0 0; padding: 0; }
+#open-notices li { margin-top: .45rem; padding: .55rem .7rem; background: #e5f6ef; border-radius: .5rem; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   main { grid-template-columns: 1fr; }
   .filters .search { flex-basis: 100%; }
@@ -336,7 +369,7 @@ aside button, details button { margin-top: .6rem; }
 </style>
 </head>
 <body>
-<header><div class="wrap top"><h1>Modevo Sales</h1><nav aria-label="Workspace"><a href="#queue">Lead queue</a><a href="#add">Add prospect</a><a href="#email">Email test</a><a href="#import">JSON import</a></nav></div></header>
+<header><div class="wrap top"><h1>Modevo Sales</h1><nav aria-label="Workspace"><a href="#queue">Lead queue</a><a href="#email-activity">Email activity</a><a href="#add">Add prospect</a><a href="#email">Email test</a><a href="#import">JSON import</a></nav></div></header>
 <main class="wrap">
 <section id="queue" aria-labelledby="queue-title">
   <h2 id="queue-title">Lead queue</h2><p class="meta">Daily target · 20 leads</p>
@@ -351,6 +384,14 @@ aside button, details button { margin-top: .6rem; }
   <div class="lead-list">${queue || '<p class="empty">' + (search || status ? 'No leads match these filters.' : 'Add a prospect or import leads to start reviewing drafts.') + '</p>'}</div>
 </section>
 <aside aria-label="Lead and email tools">
+<section id="email-activity" aria-labelledby="activity-title">
+  <h2 id="activity-title">Email activity</h2>
+  <div id="open-notices" aria-live="polite">
+    ${opens.length
+      ? '<ul>' + opens.map(open => '<li><strong>' + esc(open.business) + '</strong> · Email open recorded</li>').join('') + '</ul>'
+      : '<p class="panel-copy">No email opens recorded yet.</p>'}
+  </div>
+</section>
 <section id="add">
   <h2>Add prospect</h2>
   <form method="post"><input type="hidden" name="action" value="add">
@@ -373,6 +414,41 @@ aside button, details button { margin-top: .6rem; }
 <div id="import">${bulkImport}</div>
 </aside>
 </main>
+<script>
+  const notices = document.getElementById('open-notices');
+  let lastOpens;
+  async function refreshEmailActivity() {
+    if (document.hidden) return;
+    try {
+      const response = await fetch('/activity/opens', {cache: 'no-store'});
+      if (!response.ok) return;
+      const opens = await response.json();
+      const snapshot = JSON.stringify(opens);
+      if (snapshot === lastOpens) return;
+      lastOpens = snapshot;
+      if (!opens.length) {
+        const empty = document.createElement('p');
+        empty.className = 'panel-copy';
+        empty.textContent = 'No email opens recorded yet.';
+        notices.replaceChildren(empty);
+        return;
+      }
+      const list = document.createElement('ul');
+      for (const open of opens) {
+        const item = document.createElement('li');
+        const business = document.createElement('strong');
+        business.textContent = open.business;
+        item.append(business, ' · Email open recorded · ' + new Date(open.opened_at).toLocaleString());
+        list.append(item);
+      }
+      notices.replaceChildren(list);
+    } catch {
+      // Keep the last activity visible if a refresh fails.
+    }
+  }
+  refreshEmailActivity();
+  setInterval(refreshEmailActivity, 30000);
+</script>
 </body>
 </html>`, {headers});
 }};
