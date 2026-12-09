@@ -56,8 +56,16 @@ if(action==='add'){const vals=['business','email','subject','body'].map(k=>Strin
 else if(['approved','rejected'].includes(action)){await env.DB.prepare("UPDATE leads SET status=? WHERE id=? AND status='pending'").bind(action,Number(f.get('id'))).run();}
 return Response.redirect(new URL('/',request.url),303);
 }
-const {results}=await env.DB.prepare('SELECT * FROM leads ORDER BY id DESC LIMIT 200').all();
-const smtpResult = new URL(request.url).searchParams.get('smtp') || '';
+const params = new URL(request.url).searchParams;
+const search = (params.get('q') || '').trim().slice(0, 120);
+const statuses = new Map([
+  ['pending', 'Needs review'], ['approved', 'Approved'], ['rejected', 'Rejected'],
+]);
+const status = statuses.has(params.get('status')) ? params.get('status') : '';
+const {results} = await env.DB.prepare(
+  'SELECT * FROM leads WHERE (? = \'\' OR status = ?) AND (? = \'\' OR instr(lower(business || \' \' || email || \' \' || subject), lower(?)) > 0) ORDER BY id DESC LIMIT 201'
+).bind(status, status, search, search).all();
+const smtpResult = params.get('smtp') || '';
 const smtpMessages = new Map([
   ['ok', 'Resend accepted the test email. Check the Roundcube inbox to confirm delivery.'],
   ['missing-key', 'Cloudflare is missing the RESEND_API_KEY secret.'],
@@ -71,5 +79,77 @@ const smtpMessages = new Map([
 ]);
 const smtpMessage = smtpMessages.get(smtpResult) ??
   (/^[45][0-9]{2}$/.test(smtpResult) ? 'Resend returned HTTP ' + smtpResult + '. Check the Resend dashboard.' : '');
-return new Response('<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Modevo Sales</title><style>body{font:16px system-ui;background:#101827;color:#fff;max-width:900px;margin:auto;padding:20px}section,article{background:#202c40;padding:20px;border-radius:12px;margin:16px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:6px 0;border-radius:6px;border:0;font:inherit}button{background:#ff914d;color:#111;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>MODEVO AI SALES</h1><p>Daily target: 20 leads · Customer email delivery disabled</p><section><h2>Email delivery test</h2><p>Test sends only to info@modevodesign.com.</p>'+ (smtpMessage ? '<p>' + esc(smtpMessage) + '</p>' : '') +'<form method="post"><button name="action" value="smtp_test">Send Test Email</button></form></section><section><h2>Bulk import leads</h2><p>Paste a JSON array containing business, email, subject and body. Duplicate email addresses are skipped.</p>'+ (new URL(request.url).searchParams.has('imported')?'<p>Imported: '+esc(new URL(request.url).searchParams.get('imported'))+' · Skipped: '+esc(new URL(request.url).searchParams.get('skipped'))+'</p>':'') +'<form method="post"><textarea name="leads" rows="8" placeholder="Paste lead JSON here" required></textarea><button name="action" value="bulk_import">Import leads</button></form></section><section><h2>Add prospect</h2><form method="post"><input type="hidden" name="action" value="add"><input name="business" placeholder="Business name" required><input type="email" name="email" placeholder="Public business email" required><input name="subject" placeholder="Subject" required><textarea name="body" placeholder="Personalized email draft" required></textarea><button>Add lead</button></form></section><h2>Lead queue</h2>'+results.map(r=>'<article><h3>'+esc(r.business)+'</h3><p>'+esc(r.email)+' · '+esc(r.status)+'</p><strong>'+esc(r.subject)+'</strong><pre>'+esc(r.body)+'</pre>'+(r.status==='pending'?'<form method="post"><input type="hidden" name="id" value="'+r.id+'"><button name="action" value="approved">Approve draft</button><button name="action" value="rejected">Reject</button></form>':'')+'</article>').join('')+'</html>',{headers});
+
+const bulkImport = '<section><h2>Bulk import leads</h2><p>Paste a JSON array containing business, email, subject and body. Duplicate email addresses are skipped.</p>'+ (new URL(request.url).searchParams.has('imported')?'<p>Imported: '+esc(new URL(request.url).searchParams.get('imported'))+' · Skipped: '+esc(new URL(request.url).searchParams.get('skipped'))+'</p>':'') +'<form method="post"><textarea name="leads" rows="8" placeholder="Paste lead JSON here" required></textarea><button name="action" value="bulk_import">Import leads</button></form></secti';
+const queue = results.slice(0, 200).map(lead => {
+  const label = statuses.get(lead.status) || lead.status;
+  const review = lead.status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
+  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p><details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>' + review + '</article>';
+}).join('');
+const filterOptions = [...statuses].map(([value, label]) =>
+  '<option value="' + value + '"' + (status === value ? ' selected' : '') + '>' + label + '</option>'
+).join('');
+return new Response(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Modevo Sales</title>
+<style>
+:root{color-scheme:light;--ink:#17243b;--sub:#455672;--line:#d4dce8;--paper:#fff;--canvas:#edf2f8;--accent:#1749a5;--focus:#164ac0}
+*{box-sizing:border-box} body{margin:0;background:var(--canvas);color:var(--ink);font:1rem/1.5 system-ui,sans-serif}
+a{color:var(--accent)} a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+header{background:#162640;color:white} .wrap{width:min(1180px,calc(100% - 2rem));margin-inline:auto}
+.top{padding:1.7rem 0 1.4rem;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(1.65rem,4vw,2.4rem);letter-spacing:-.035em}h2{font-size:1.25rem;letter-spacing:-.02em}h3{font-size:1.05rem}
+nav{display:flex;flex-wrap:wrap;gap:.75rem 1.15rem}nav a{color:#e7efff;text-underline-offset:.24em}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(16rem,22rem);gap:1.25rem;align-items:start;padding-block:1.35rem 2rem}
+section,.lead{min-width:0;background:var(--paper);border:1px solid var(--line);border-radius:1rem;padding:1.2rem}
+aside{display:grid;gap:1rem}.lead-list{display:grid;gap:.8rem;margin-top:1rem}.lead{background:#f8faff}
+.lead-header,.actions{display:flex;gap:.6rem 1rem;flex-wrap:wrap;align-items:start}.lead-header{justify-content:space-between}
+.recipient,.meta,.panel-copy{color:var(--sub);overflow-wrap:anywhere}.subject{margin:.8rem 0 .4rem;font-weight:650;overflow-wrap:anywhere}
+.badge{color:#273e6c;background:#e4edfb;border-radius:10rem;padding:.18rem .65rem;font-size:.85rem;font-weight:650}
+details{border-top:1px solid var(--line);padding-top:.55rem}summary{cursor:pointer;color:var(--accent);font-weight:600}.draft{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.6rem}
+form{margin-top:.75rem}label{display:block;font-weight:600;margin-bottom:.25rem}
+input:not([type=hidden]),select,textarea{display:block;width:100%;border:1px solid #8c9cb3;border-radius:.5rem;padding:.55rem .65rem;font:inherit;color:inherit;background:white}
+textarea{resize:vertical}.field+.field{margin-top:.6rem} button{border:1px solid var(--accent);border-radius:.5rem;padding:.5rem .8rem;min-height:2.65rem;font:inherit;font-weight:650;cursor:pointer;background:var(--accent);color:white}
+button.secondary{background:white;color:var(--accent)} aside button{margin-top:.55rem}.filters{display:flex;flex-wrap:wrap;gap:.55rem;align-items:end}.filters .search{flex:1 1 11rem}
+.meta,.panel-copy{margin-top:.35rem}.notice{margin-top:.7rem;border-left:3px solid var(--accent);padding:.45rem .65rem;background:#edf4ff}.empty{padding:1.2rem 0;color:var(--sub)}
+@media(max-width:760px){main{grid-template-columns:1fr}.filters .search{flex-basis:100%}}
+</style>
+</head>
+<body>
+<header><div class="wrap top"><h1>Modevo Sales</h1><nav aria-label="Workspace"><a href="#queue">Lead queue</a><a href="#add">Add prospect</a><a href="#email">Email test</a><a href="#import">JSON import</a></nav></div></header>
+<main class="wrap">
+<section id="queue" aria-labelledby="queue-title">
+  <h2 id="queue-title">Lead queue</h2><p class="meta">Daily target · 20 leads</p>
+  <form class="filters" method="get" action="/#queue" role="search">
+    <div class="search"><label for="q">Search leads</label><input type="search" name="q" id="q" maxlength="120" value="${esc(search)}" placeholder="Business, email, or subject"></div>
+    <div><label for="status">Status</label><select id="status" name="status"><option value="">All statuses</option>${filterOptions}</select></div>
+    <button class="secondary">Apply filters</button>${search || status ? '<a href="/#queue">Clear</a>' : ''}
+  </form>
+  <p class="meta">${Math.min(results.length, 200)} ${results.length === 1 ? 'lead' : 'leads'}${results.length > 200 ? ' shown. Filter to narrow results.' : ''}</p>
+  <div class="lead-list">${queue || '<p class="empty">' + (search || status ? 'No leads match these filters.' : 'Add a prospect or import leads to start reviewing drafts.') + '</p>'}</div>
+</section>
+<aside aria-label="Lead and email tools">
+<section id="add">
+  <h2>Add prospect</h2>
+  <form method="post"><input type="hidden" name="action" value="add">
+    <div class="field"><label for="business">Business name</label><input id="business" name="business" required></div>
+    <div class="field"><label for="email-address">Public business email</label><input type="email" id="email-address" name="email" required></div>
+    <div class="field"><label for="subject">Subject</label><input id="subject" name="subject" required></div>
+    <div class="field"><label for="body">Email draft</label><textarea id="body" name="body" rows="5" required></textarea></div>
+    <button>Add lead</button>
+  </form>
+</section>
+<section id="email">
+  <h2>Email delivery test</h2><p class="panel-copy">Send a test to info@modevodesign.com through Resend.</p>
+  ${smtpMessage ? '<p class="notice" role="status">' + esc(smtpMessage) + '</p>' : ''}
+  <form method="post"><button name="action" value="smtp_test">Send Test Email</button></form>
+</section>
+<div id="import">${bulkImport}</div>
+</aside>
+</main>
+</body>
+</html>`, {headers});
 }};
