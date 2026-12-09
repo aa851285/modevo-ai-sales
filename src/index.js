@@ -17,6 +17,38 @@ const createLeadMessages = `CREATE TABLE IF NOT EXISTS lead_messages (
   lead_id INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE, accepted_at INTEGER NOT NULL
 )`;
 
+const createLeadFollowUps = `CREATE TABLE IF NOT EXISTS lead_followups (
+  lead_id INTEGER PRIMARY KEY REFERENCES leads(id) ON DELETE CASCADE,
+  follow_up_on TEXT,
+  notes TEXT NOT NULL DEFAULT ''
+)`;
+const createFollowUpIndex = `CREATE INDEX IF NOT EXISTS lead_followups_due ON lead_followups (follow_up_on)`;
+const followUpDate = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+const followUpDisplay = new Intl.DateTimeFormat('en-PK', {
+  timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric',
+});
+
+function localToday() {
+  const parts = Object.fromEntries(followUpDate.formatToParts().map(part => [part.type, part.value]));
+  return parts.year + '-' + parts.month + '-' + parts.day;
+}
+
+async function dueFollowUps(db, today) {
+  const {results} = await db.prepare(`
+    SELECT leads.business, leads.email, lead_followups.follow_up_on
+    FROM lead_followups JOIN leads ON leads.id = lead_followups.lead_id
+    WHERE follow_up_on <= ? ORDER BY follow_up_on, leads.id LIMIT 7
+  `).bind(today).all();
+  if (!results.length) return '<p class="panel-copy">No follow-ups due. Set a date on a lead to add it here.</p>';
+  return '<ul>' + results.slice(0, 6).map(lead => {
+    const due = lead.follow_up_on === today ? 'Due today' : 'Overdue · ' + followUpDisplay.format(new Date(lead.follow_up_on));
+    return '<li><a href="/?q=' + encodeURIComponent(lead.email) + '#queue">' + escapeHtml(lead.business) +
+      '</a><span>' + escapeHtml(due) + '</span></li>';
+  }).join('') + '</ul>' + (results.length > 6 ? '<p class="panel-copy"><a href="/?status=due#queue">View all due follow-ups</a></p>' : '');
+}
+
 async function receiveDeliveryEvent(request, env) {
   if (request.method !== 'POST') return new Response(null, {status: 405, headers: {Allow: 'POST'}});
   const secret = env.RESEND_WEBHOOK_SECRET?.trim();
@@ -137,6 +169,8 @@ if(!env.DB)return new Response('Setup required: bind D1 database as DB',{status:
 await env.DB.batch([
   env.DB.prepare("CREATE TABLE IF NOT EXISTS leads (id INTEGER PRIMARY KEY, business TEXT NOT NULL, email TEXT UNIQUE NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')"),
   env.DB.prepare(createLeadMessages),
+  env.DB.prepare(createLeadFollowUps),
+  env.DB.prepare(createFollowUpIndex),
   env.DB.prepare(createDeliveryEvents),
   env.DB.prepare(createDeliveryIndex),
 ]);
@@ -159,7 +193,17 @@ function renderLead(lead) {
       '<p class="meta">Save your changes before sending.</p><div class="actions"><button class="secondary" name="action" value="edit_draft">Save draft</button>' +
       '<button type="button" class="secondary" data-insert-booking hidden>Add booking link</button></div></form></details>'
     : '<details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>';
-  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(lead.status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + review + send + '</article>';
+  const due = lead.follow_up_on ? followUpDisplay.format(new Date(lead.follow_up_on)) : '';
+  const followUp = '<details class="lead-followup"><summary>Follow-up &amp; notes<span class="followup-date">' +
+    (due ? ' · ' + esc(due) : '') + '</span></summary><form method="post">' +
+    '<input type="hidden" name="id" value="' + id + '">' +
+    '<div class="field"><label for="followup-' + id + '">Follow-up date</label><input type="date" id="followup-' +
+    id + '" name="follow_up_on" value="' + esc(lead.follow_up_on || '') + '"></div>' +
+    '<div class="field"><label for="notes-' + id + '">Private notes</label><textarea id="notes-' + id +
+    '" name="notes" rows="3" maxlength="4000">\n' + esc(lead.notes || '') + '</textarea></div>' +
+    '<p class="meta">These notes stay in Modevo Sales. Clear the date to remove the reminder.</p>' +
+    '<button class="secondary" name="action" value="save_followup">Save follow-up</button></form></details>';
+  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(lead.status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + followUp + review + send + '</article>';
 }
 if (request.method === 'GET' && new URL(request.url).pathname === '/activity/opens') {
   const requested = Number(new URL(request.url).searchParams.get('limit'));
@@ -177,6 +221,37 @@ if(action==='smtp_test'){
     text: 'Resend is working.',
   }) : 'missing-key';
   return Response.redirect(new URL('/?smtp=' + (result?.messageId ? 'ok' : result), request.url), 303);
+}
+if(action==='save_followup'){
+  const id = Number(f.get('id'));
+  const date = f.get('follow_up_on');
+  const notes = f.get('notes');
+  const parsedDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(date) : null;
+  const validDate = date === '' || (parsedDate && Number.isFinite(parsedDate.valueOf()) && parsedDate.toISOString().slice(0, 10) === date);
+  const inline = request.headers.get('X-Modevo-Followup') === '1';
+  if (!Number.isSafeInteger(id) || id < 1 || !validDate || typeof notes !== 'string' || notes.length > 4000) {
+    const error = 'Use a valid follow-up date and notes of up to 4,000 characters.';
+    return inline ? Response.json({error}, {status: 400, headers: {'Cache-Control': 'no-store'}})
+      : new Response(error, {status: 400, headers});
+  }
+  const saved = await env.DB.prepare(`INSERT INTO lead_followups (lead_id, follow_up_on, notes)
+    SELECT id, ?, ? FROM leads WHERE id = ?
+    ON CONFLICT(lead_id) DO UPDATE SET follow_up_on=excluded.follow_up_on, notes=excluded.notes`)
+    .bind(date || null, notes.trim(), id).run();
+  if (!saved.meta.changes) {
+    const error = 'This lead is no longer available.';
+    return inline ? Response.json({error}, {status: 404, headers: {'Cache-Control': 'no-store'}})
+      : new Response(error, {status: 404, headers});
+  }
+  if (inline) {
+    const today = localToday();
+    return Response.json({dateLabel: parsedDate ? followUpDisplay.format(parsedDate) : '',
+      isDue: Boolean(date && date <= today), dueHtml: await dueFollowUps(env.DB, today)}, {headers: {'Cache-Control': 'no-store'}});
+  }
+  const redirect = new URL(request.url);
+  redirect.searchParams.set('followup', 'saved');
+  redirect.hash = 'queue';
+  return Response.redirect(redirect, 303);
 }
 if(action==='edit_draft'){
   const id = Number(f.get('id'));
@@ -243,7 +318,9 @@ if(action==='add'){const vals=['business','email','subject','body'].map(k=>Strin
 else if (action === 'approved' || action === 'rejected') {
   const id = Number(f.get('id'));
   if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
-  const lead = await env.DB.prepare("UPDATE leads SET status=? WHERE id=? AND status='pending' RETURNING *")
+  const lead = await env.DB.prepare(`UPDATE leads SET status=? WHERE id=? AND status='pending'
+    RETURNING *, (SELECT follow_up_on FROM lead_followups WHERE lead_id=leads.id) AS follow_up_on,
+    (SELECT notes FROM lead_followups WHERE lead_id=leads.id) AS notes`)
     .bind(action, id).first();
   if (request.headers.get('X-Modevo-Review') === '1') {
     return Response.json(lead ? {card: renderLead(lead), status: lead.status} : {error: 'This lead has already been reviewed.'},
@@ -258,16 +335,20 @@ return Response.redirect(new URL('/',request.url),303);
 const params = new URL(request.url).searchParams;
 const search = (params.get('q') || '').trim().slice(0, 120);
 
-const status = statuses.has(params.get('status')) ? params.get('status') : '';
+const today = localToday();
+const requestedStatus = params.get('status');
+const status = requestedStatus === 'due' || statuses.has(requestedStatus) ? requestedStatus : '';
 const {results} = await env.DB.prepare(
-  `SELECT leads.*, lead_messages.message_id,
+  `SELECT leads.*, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes,
     (SELECT event_type FROM delivery_events WHERE message_id = lead_messages.message_id
       AND event_type <> 'email.opened'
       ORDER BY occurred_at DESC, event_id DESC LIMIT 1) AS delivery_event
   FROM leads LEFT JOIN lead_messages ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
-  WHERE (? = '' OR status = ?) AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)
-  ORDER BY leads.id DESC LIMIT 201`
-).bind(status, status, search, search).all();
+  LEFT JOIN lead_followups ON lead_followups.lead_id = leads.id
+  WHERE (? = '' OR status = ? OR (? = 'due' AND follow_up_on <= ?))
+    AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)
+  ORDER BY CASE WHEN ? = 'due' THEN follow_up_on END, leads.id DESC LIMIT 201`
+).bind(status, status, status, today, search, search, status).all();
 const smtpResult = params.get('smtp') || '';
 const smtpMessages = new Map([
   ['ok', 'Resend accepted the test email. Check the Roundcube inbox to confirm delivery.'],
@@ -298,7 +379,7 @@ const draftMessage = new Map([
   ['unavailable', 'This draft can no longer be edited. Check its current status.'],
 ]).get(params.get('draft'));
 const queue = results.slice(0, 200).map(renderLead).join('');
-const filterLinks = [['', 'All leads'], ...statuses].map(([value, label]) => {
+const filterLinks = [['', 'All leads'], ['due', 'Follow-ups due'], ...statuses].map(([value, label]) => {
   const target = new URL('/', request.url);
   if (search) target.searchParams.set('q', search);
   if (value) target.searchParams.set('status', value);
@@ -313,7 +394,7 @@ const queueResults = '<p id="visible-leads" class="meta" data-count="' + Math.mi
 if (request.headers.get('X-Modevo-Queue') === '1') {
   return Response.json({results: queueResults, status, search}, {headers: {'Cache-Control': 'no-store'}});
 }
-const opens = await recentEmailOpens(env.DB);
+const [opens, followUps] = await Promise.all([recentEmailOpens(env.DB), dueFollowUps(env.DB, today)]);
 return new Response(`<!doctype html>
 <html lang="en">
 <head>
@@ -369,6 +450,13 @@ section[id], #import { scroll-margin-top: 1rem; }
 #queue { box-shadow: 0 .55rem 1.4rem #15352e0a; }
 aside { display: grid; gap: .9rem; min-width: 0; }
 aside h2, #import h2 { font-size: 1.22rem; }
+#followups { background: #eaf2f9; border-color: #d0e1ef; }
+#due-followups ul { list-style: none; margin: .65rem 0 0; padding: 0; }
+#due-followups li { padding: .5rem .65rem; margin-top: .35rem; background: #f9fcff; border: 1px solid #d8e6f1; border-radius: .5rem; overflow-wrap: anywhere; }
+#due-followups li a { font-weight: 720; }
+#due-followups li span, .followup-date { color: var(--sub); font-size: .83rem; font-weight: 550; }
+#due-followups li span { display: block; }
+.lead-followup { margin-top: .6rem; }
 #email-activity { background: #e4f3eb; border-color: #c7e1d4; }
 #booking { background: #fff6df; border-color: #eaddbb; }
 #booking a { display: inline-block; margin-top: .2rem; color: #62470b; font-weight: 750; }
@@ -450,7 +538,7 @@ button:disabled { opacity: .65; cursor: wait; }
     <div class="top">
       <a class="wordmark" href="/">Modevo Design</a>
       <nav class="workspace-nav" aria-label="Workspace">
-        <a href="#queue">Lead queue</a><a href="#email-activity">Email activity</a><a href="#booking">Discovery calls</a><a href="#add">Add prospect</a><a href="#import" class="nav-import">JSON import</a>
+        <a href="#queue">Lead queue</a><a href="#followups">Follow-ups</a><a href="#email-activity">Email activity</a><a href="#booking">Discovery calls</a><a href="#add">Add prospect</a><a href="#import" class="nav-import">JSON import</a>
       </nav>
     </div>
     <div class="hero"><h1>Sales workspace</h1><p class="daily-target">Daily target <strong>20 leads</strong></p></div>
@@ -461,6 +549,7 @@ button:disabled { opacity: .65; cursor: wait; }
   <h2 id="queue-title">Lead queue</h2>
   ${env.RESEND_WEBHOOK_SECRET ? '' : '<p class="meta">Connect the Resend webhook to see delivery updates here.</p>'}
   ${sendMessage || draftMessage ? '<p class="notice" role="status">' + esc(sendMessage || draftMessage) + '</p>' : ''}
+  ${params.get('followup') === 'saved' ? '<p class="notice" role="status">Follow-up saved.</p>' : ''}
   <nav class="status-filters" aria-label="Filter leads by status">${filterLinks}</nav>
   <form class="filters" id="lead-filter-form" method="get" action="/#queue" role="search">
     <input type="hidden" name="status" id="lead-filter-status" value="${status}">
@@ -471,6 +560,11 @@ button:disabled { opacity: .65; cursor: wait; }
   <div id="queue-results" tabindex="-1">${queueResults}</div>
 </section>
 <aside aria-label="Lead and email tools">
+<section id="followups" aria-labelledby="followups-title">
+  <h2 id="followups-title">Today’s follow-ups</h2>
+  <p class="panel-copy">Due today or overdue · Pakistan time</p>
+  <div id="due-followups" aria-live="polite">${followUps}</div>
+</section>
 <section id="email-activity" aria-labelledby="activity-title">
   <h2 id="activity-title">Email activity</h2>
   <p class="panel-copy">Recent opens · Pakistan time</p>
@@ -583,7 +677,7 @@ button:disabled { opacity: .65; cursor: wait; }
         .find(item => item.dataset.leadId === card.dataset.leadId);
       const shouldRestoreFocus = currentCard === card && document.activeElement === document.body;
       const activeFilter = filterForm.elements.status.value;
-      if (currentCard && (!activeFilter || activeFilter === data.status)) {
+      if (currentCard && (!activeFilter || activeFilter === data.status || activeFilter === 'due')) {
         currentCard.outerHTML = data.card;
       } else if (currentCard) {
         currentCard.remove();
@@ -600,6 +694,38 @@ button:disabled { opacity: .65; cursor: wait; }
     } finally {
       delete form.dataset.saving;
       for (const control of form.querySelectorAll('button')) control.disabled = false;
+    }
+  });
+
+  const dueFollowUpsPanel = document.getElementById('due-followups');
+  let followUpSaving = false;
+  resultsPanel.addEventListener('submit', async event => {
+    const button = event.submitter;
+    if (button?.value !== 'save_followup') return;
+    event.preventDefault();
+    if (followUpSaving) {
+      announce('A follow-up is already saving. Try again in a moment.');
+      return;
+    }
+    const form = event.target;
+    const body = new FormData(form);
+    body.set('action', 'save_followup');
+    followUpSaving = button.disabled = true;
+    try {
+      const response = await fetch(location.href, {method: 'POST', headers: {'X-Modevo-Followup': '1'}, body});
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || 'Could not save the follow-up.');
+      dueFollowUpsPanel.innerHTML = data.dueHtml;
+      const date = form.closest('details').querySelector('.followup-date');
+      date.textContent = data.dateLabel ? ' · ' + data.dateLabel : '';
+      if (filterForm.elements.status.value === 'due' && !data.isDue) {
+        await loadQueue(new URL(location.href), false);
+      }
+      announce('Follow-up saved.');
+    } catch (error) {
+      announce(error instanceof SyntaxError ? 'Could not save the follow-up. Try again.' : error.message);
+    } finally {
+      followUpSaving = button.disabled = false;
     }
   });
 
