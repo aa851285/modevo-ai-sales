@@ -190,7 +190,11 @@ const statuses = new Map([
 function renderLead(lead) {
   const status = lead.opted_out ? 'opted_out' : lead.status;
   const label = (lead.opted_out ? null : deliveryLabels.get(lead.delivery_event)) || statuses.get(status) || status;
-  const review = status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
+  const reviewButtons = status === 'pending'
+    ? '<button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button>'
+    : status === 'rejected' ? '<button class="secondary" name="action" value="restore_review">Restore to Needs review</button>' : '';
+  const review = reviewButtons ? '<form class="actions" method="post"><input type="hidden" name="id" value="' +
+    esc(lead.id) + '">' + reviewButtons + '</form>' : '';
   const send = status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
   const editable = status === 'pending' || status === 'approved';
   const id = esc(lead.id);
@@ -360,16 +364,19 @@ if(action==='add'){
   if (!inserted.meta.changes) next.searchParams.set('contact', 'not-added');
   return Response.redirect(next, 303);
 }
-else if (action === 'approved' || action === 'rejected') {
+else if (action === 'approved' || action === 'rejected' || action === 'restore_review') {
   const id = Number(f.get('id'));
+  const restoring = action === 'restore_review';
+  const fromStatus = restoring ? 'rejected' : 'pending';
+  const toStatus = restoring ? 'pending' : action;
   if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
-  const lead = await env.DB.prepare(`UPDATE leads SET status=? WHERE id=? AND status='pending'
+  const lead = await env.DB.prepare(`UPDATE leads SET status=? WHERE id=? AND status=?
     AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
     RETURNING *, (SELECT follow_up_on FROM lead_followups WHERE lead_id=leads.id) AS follow_up_on,
     (SELECT notes FROM lead_followups WHERE lead_id=leads.id) AS notes`)
-    .bind(action, id).first();
+    .bind(toStatus, id, fromStatus).first();
   if (request.headers.get('X-Modevo-Review') === '1') {
-    return Response.json(lead ? {card: renderLead(lead), status: lead.status} : {error: 'This lead has already been reviewed or is marked Do not contact.'},
+    return Response.json(lead ? {card: renderLead(lead), status: lead.status} : {error: 'This lead’s status has changed or it is marked Do not contact.'},
       {status: lead ? 200 : 409, headers: {'Cache-Control': 'no-store'}});
   }
   const redirect = new URL(request.url);
@@ -759,7 +766,7 @@ button:disabled { opacity: .65; cursor: wait; }
   });
   resultsPanel.addEventListener('submit', async event => {
     const button = event.submitter;
-    if (!button || !['approved', 'rejected'].includes(button.value)) return;
+    if (!button || !['approved', 'rejected', 'restore_review'].includes(button.value)) return;
     event.preventDefault();
     const form = event.target;
     if (form.dataset.saving) return;
@@ -783,7 +790,7 @@ button:disabled { opacity: .65; cursor: wait; }
         await loadQueue(new URL(location.href), false, true);
       }
       if (shouldRestoreFocus) resultsPanel.focus({preventScroll: true});
-      announce(data.status === 'approved' ? 'Lead approved.' : 'Lead rejected.');
+      announce({approved: 'Lead approved.', rejected: 'Lead rejected.', pending: 'Lead restored to Needs review.'}[data.status]);
     } catch (error) {
       announce(error instanceof SyntaxError ? 'Could not update this lead. Try again.' : error.message);
     } finally {
