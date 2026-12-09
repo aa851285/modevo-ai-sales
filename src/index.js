@@ -1,3 +1,64 @@
+const deliveryLabels = new Map([
+  ['email.sent', 'Sent by Resend'],
+  ['email.delivered', 'Delivered'],
+  ['email.delivery_delayed', 'Delivery delayed'],
+  ['email.bounced', 'Bounced'],
+  ['email.complained', 'Spam complaint'],
+  ['email.failed', 'Delivery failed'],
+  ['email.suppressed', 'Suppressed by Resend'],
+]);
+
+const createDeliveryEvents = `CREATE TABLE IF NOT EXISTS delivery_events (
+  event_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, event_type TEXT NOT NULL, occurred_at INTEGER NOT NULL
+)`;
+const createDeliveryIndex = `CREATE INDEX IF NOT EXISTS delivery_events_message_time
+  ON delivery_events (message_id, occurred_at DESC)`;
+const createLeadMessages = `CREATE TABLE IF NOT EXISTS lead_messages (
+  lead_id INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE, accepted_at INTEGER NOT NULL
+)`;
+
+async function receiveDeliveryEvent(request, env) {
+  if (request.method !== 'POST') return new Response(null, {status: 405, headers: {Allow: 'POST'}});
+  const secret = env.RESEND_WEBHOOK_SECRET?.trim();
+  if (!env.DB || !secret?.startsWith('whsec_')) return new Response(null, {status: 503});
+
+  const eventId = request.headers.get('svix-id') || '';
+  const timestamp = request.headers.get('svix-timestamp') || '';
+  const signatures = request.headers.get('svix-signature')?.trim().split(/\s+/) ?? [];
+  if (!eventId || eventId.length > 150 || !/^\d{10}$/.test(timestamp) ||
+      Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 || !signatures.length) {
+    return new Response(null, {status: 401});
+  }
+
+  const body = await request.text();
+  if (body.length > 65536) return new Response(null, {status: 413});
+  const decode = b64 => Uint8Array.from(atob(b64), char => char.charCodeAt(0));
+  try {
+    const key = await crypto.subtle.importKey('raw', decode(secret.slice(6)), {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
+    const signed = new TextEncoder().encode(eventId + '.' + timestamp + '.' + body);
+    const checks = signatures.filter(sig => /^v1,[A-Za-z0-9+/]{43}=$/.test(sig));
+    const verified = await Promise.all(checks.map(sig => crypto.subtle.verify('HMAC', key, decode(sig.slice(3)), signed)));
+    if (!verified.some(Boolean)) return new Response(null, {status: 401});
+  } catch {
+    return new Response(null, {status: 401});
+  }
+
+  let event;
+  try { event = JSON.parse(body); } catch { return new Response(null, {status: 400}); }
+  if (!deliveryLabels.has(event?.type)) return new Response(null, {status: 204});
+  const messageId = event.data?.email_id;
+  const occurredAt = Date.parse(event.created_at);
+  if (typeof messageId !== 'string' || !messageId || messageId.length > 150 || !Number.isFinite(occurredAt)) {
+    return new Response(null, {status: 400});
+  }
+  await env.DB.batch([
+    env.DB.prepare(createDeliveryEvents),
+    env.DB.prepare(`INSERT INTO delivery_events (event_id, message_id, event_type, occurred_at)
+      VALUES (?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING`).bind(eventId, messageId, event.type, occurredAt),
+  ]);
+  return new Response(null, {status: 204});
+}
+
 async function sendEmail(apiKey, {to, subject, text}, idempotencyKey) {
 const controller = new AbortController();
 const timeout = setTimeout(() => controller.abort(), 15000);
@@ -19,7 +80,7 @@ try {
     if (error instanceof SyntaxError) return null;
     throw error;
   });
-  return typeof data?.id === 'string' && data.id ? 'ok' : 'unexpected';
+  return typeof data?.id === 'string' && data.id ? {messageId: data.id} : 'unexpected';
 } catch {
   return controller.signal.aborted ? 'timeout' : 'connection';
 } finally {
@@ -28,12 +89,18 @@ try {
 }
 
 export default { async fetch(request, env) {
+if (new URL(request.url).pathname === '/webhooks/resend') return receiveDeliveryEvent(request, env);
 const headers={'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','x-frame-options':'DENY'};
 if(!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length<16) return new Response('Setup required: configure ADMIN_PASSWORD secret (16+ characters).',{status:503});
 const auth=request.headers.get('Authorization')||''; let valid=false; try {valid=atob(auth.slice(6))==='admin:'+env.ADMIN_PASSWORD && auth.startsWith('Basic ')}catch{}
 if(!valid)return new Response('Login required',{status:401,headers:{'WWW-Authenticate':'Basic realm="Modevo Sales"','Cache-Control':'no-store'}});
 if(!env.DB)return new Response('Setup required: bind D1 database as DB',{status:503});
-await env.DB.prepare("CREATE TABLE IF NOT EXISTS leads (id INTEGER PRIMARY KEY, business TEXT NOT NULL, email TEXT UNIQUE NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')").run();
+await env.DB.batch([
+  env.DB.prepare("CREATE TABLE IF NOT EXISTS leads (id INTEGER PRIMARY KEY, business TEXT NOT NULL, email TEXT UNIQUE NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')"),
+  env.DB.prepare(createLeadMessages),
+  env.DB.prepare(createDeliveryEvents),
+  env.DB.prepare(createDeliveryIndex),
+]);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 if(request.method==='POST'){
 if(request.headers.get('Origin')!==new URL(request.url).origin)return new Response('Forbidden',{status:403});
@@ -45,7 +112,7 @@ if(action==='smtp_test'){
     subject: 'Modevo email API test',
     text: 'Resend is working.',
   }) : 'missing-key';
-  return Response.redirect(new URL('/?smtp=' + result, request.url), 303);
+  return Response.redirect(new URL('/?smtp=' + (result?.messageId ? 'ok' : result), request.url), 303);
 }
 if(action==='edit_draft'){
   const id = Number(f.get('id'));
@@ -84,8 +151,13 @@ if(action==='send_lead'){
     subject: lead.subject,
     text: lead.body,
   }, 'modevo-lead-' + id);
-  if (outcome === 'ok') {
-    await env.DB.prepare("UPDATE leads SET status='sent' WHERE id=? AND status='sending'").bind(id).run();
+  if (outcome?.messageId) {
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO lead_messages (lead_id, message_id, accepted_at) VALUES (?, ?, ?)
+        ON CONFLICT(lead_id) DO UPDATE SET message_id=excluded.message_id, accepted_at=excluded.accepted_at`)
+        .bind(id, outcome.messageId, Date.now()),
+      env.DB.prepare("UPDATE leads SET status='sent' WHERE id=? AND status='sending'").bind(id),
+    ]);
     return result('ok');
   }
   if (/^4[0-9]{2}$/.test(outcome) && outcome !== '408' && outcome !== '409') {
@@ -115,7 +187,12 @@ const statuses = new Map([
 ]);
 const status = statuses.has(params.get('status')) ? params.get('status') : '';
 const {results} = await env.DB.prepare(
-  'SELECT * FROM leads WHERE (? = \'\' OR status = ?) AND (? = \'\' OR instr(lower(business || \' \' || email || \' \' || subject), lower(?)) > 0) ORDER BY id DESC LIMIT 201'
+  `SELECT leads.*, lead_messages.message_id,
+    (SELECT event_type FROM delivery_events WHERE message_id = lead_messages.message_id
+      ORDER BY occurred_at DESC, event_id DESC LIMIT 1) AS delivery_event
+  FROM leads LEFT JOIN lead_messages ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
+  WHERE (? = '' OR status = ?) AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)
+  ORDER BY leads.id DESC LIMIT 201`
 ).bind(status, status, search, search).all();
 const smtpResult = params.get('smtp') || '';
 const smtpMessages = new Map([
@@ -147,7 +224,7 @@ const draftMessage = new Map([
   ['unavailable', 'This draft can no longer be edited. Check its current status.'],
 ]).get(params.get('draft'));
 const queue = results.slice(0, 200).map(lead => {
-  const label = statuses.get(lead.status) || lead.status;
+  const label = deliveryLabels.get(lead.delivery_event) || statuses.get(lead.status) || lead.status;
   const review = lead.status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
   const send = lead.status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
   const editable = lead.status === 'pending' || lead.status === 'approved';
@@ -263,6 +340,7 @@ aside button, details button { margin-top: .6rem; }
 <main class="wrap">
 <section id="queue" aria-labelledby="queue-title">
   <h2 id="queue-title">Lead queue</h2><p class="meta">Daily target · 20 leads</p>
+  ${env.RESEND_WEBHOOK_SECRET ? '' : '<p class="meta">Connect the Resend webhook to see delivery updates here.</p>'}
   ${sendMessage || draftMessage ? '<p class="notice" role="status">' + esc(sendMessage || draftMessage) + '</p>' : ''}
   <form class="filters" method="get" action="/#queue" role="search">
     <div class="search"><label for="q">Search leads</label><input type="search" name="q" id="q" maxlength="120" value="${esc(search)}" placeholder="Business, email, or subject"></div>
