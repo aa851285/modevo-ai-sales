@@ -12,13 +12,29 @@ const f=await request.formData(); const action=f.get('action');
 if(action==='smtp_test'){
 const result = code => Response.redirect(new URL('/?smtp=' + code, request.url), 303);
 if (!env.SMTP_API_KEY || env.SMTP_API_KEY.length < 32) return result('missing-key');
+const controller = new AbortController();
+const timeout = setTimeout(() => controller.abort(), 60000);
 try {
-const upstream=await fetch('https://modevodesign.com/modevo-sales-area/sales-api/send-email.php',{method:'POST',headers:{'X-API-Key':env.SMTP_API_KEY,'Content-Type':'application/json'},body:'{}',redirect:'error',signal:AbortSignal.timeout(25000)});
-if (!upstream.ok) return result(String(upstream.status));
-const data = await upstream.json().catch(() => null);
-return result(data?.success === true ? 'ok' : 'unexpected');
-} catch {
-return result('connection');
+  const upstream = await fetch('https://modevodesign.com/modevo-sales-area/sales-api/send-email.php', {
+    method: 'POST',
+    headers: {'X-API-Key': env.SMTP_API_KEY, 'Content-Type': 'application/json'},
+    body: '{}',
+    redirect: 'manual',
+    signal: controller.signal,
+  });
+  if (upstream.status >= 300 && upstream.status < 400) return result('redirect');
+  if (!upstream.ok) return result(String(upstream.status));
+  const data = await upstream.json().catch(error => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  });
+  return result(data?.success === true ? 'ok' : 'unexpected');
+} catch (error) {
+  if (controller.signal.aborted) return result('timeout');
+  console.error('SMTP endpoint request failed', error);
+  return result('connection');
+} finally {
+  clearTimeout(timeout);
 }
 }
 if(action==='bulk_import'){
@@ -42,7 +58,9 @@ const smtpMessages = new Map([
   ['401', 'The PHP endpoint returned HTTP 401. Check that SMTP_API_KEY in Cloudflare matches api_key in smtp-config.php.'],
   ['404', 'The PHP endpoint returned HTTP 404. Check the URL and file location in cPanel.'],
   ['500', 'The PHP endpoint returned HTTP 500. Check the PHP error log in cPanel for a Modevo SMTP entry from this test.'],
-  ['connection', 'Cloudflare could not complete the request to the PHP endpoint. Check for a redirect, connection error, or timeout.'],
+  ['redirect', 'The PHP endpoint redirected the request. Check the endpoint URL and redirect rules.'],
+  ['timeout', 'The PHP endpoint did not respond within 60 seconds. Check the PHP and SMTP logs in cPanel.'],
+  ['connection', 'Cloudflare could not connect to the PHP endpoint. Check the Worker logs for the request error.'],
   ['unexpected', 'The PHP endpoint returned an unexpected response. Check the PHP error log in cPanel.'],
   ['failed', 'SMTP test failed. Run the test again to see the current error.'],
 ]);
