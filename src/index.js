@@ -47,6 +47,27 @@ if(action==='smtp_test'){
   }) : 'missing-key';
   return Response.redirect(new URL('/?smtp=' + result, request.url), 303);
 }
+if(action==='edit_draft'){
+  const id = Number(f.get('id'));
+  const subject = f.get('subject');
+  const body = f.get('body');
+  if (!Number.isSafeInteger(id) || id < 1 ||
+      typeof subject !== 'string' || !subject.trim() || subject.length > 10000 ||
+      typeof body !== 'string' || !body.trim() || body.length > 10000) {
+    return new Response('Enter a subject and message of up to 10,000 characters each.', {status: 400, headers});
+  }
+  const saved = await env.DB.prepare(
+    "UPDATE leads SET subject=?, body=? WHERE id=? AND status IN ('pending', 'approved')"
+  ).bind(subject.trim(), body.trim(), id).run();
+  const current = new URL(request.url);
+  const next = new URL('/', request.url);
+  for (const filter of ['q', 'status']) {
+    if (current.searchParams.has(filter)) next.searchParams.set(filter, current.searchParams.get(filter));
+  }
+  next.searchParams.set('draft', saved.meta.changes ? 'saved' : 'unavailable');
+  next.hash = 'queue';
+  return Response.redirect(next, 303);
+}
 if(action==='send_lead'){
   const result = code => Response.redirect(new URL('/?send=' + code + '#queue', request.url), 303);
   const id = Number(f.get('id'));
@@ -121,11 +142,24 @@ const sendMessages = new Map([
 ]);
 const sendMessage = sendMessages.get(sendResult) ??
   (/^4[0-9]{2}$/.test(sendResult ?? '') ? 'Resend declined the send (HTTP ' + sendResult + '). The draft is still approved.' : '');
+const draftMessage = new Map([
+  ['saved', 'Draft changes saved.'],
+  ['unavailable', 'This draft can no longer be edited. Check its current status.'],
+]).get(params.get('draft'));
 const queue = results.slice(0, 200).map(lead => {
   const label = statuses.get(lead.status) || lead.status;
   const review = lead.status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
   const send = lead.status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
-  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p><details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>' + review + send + '</article>';
+  const editable = lead.status === 'pending' || lead.status === 'approved';
+  const id = esc(lead.id);
+  const draft = editable
+    ? '<details><summary>Review or edit email draft</summary><form method="post">' +
+      '<input type="hidden" name="id" value="' + id + '">' +
+      '<div class="field"><label for="draft-subject-' + id + '">Subject</label><input id="draft-subject-' + id + '" name="subject" maxlength="10000" required value="' + esc(lead.subject) + '"></div>' +
+      '<div class="field"><label for="draft-body-' + id + '">Message</label><textarea id="draft-body-' + id + '" name="body" rows="8" maxlength="10000" required>\n' + esc(lead.body) + '</textarea></div>' +
+      '<p class="meta">Save your changes before sending.</p><button class="secondary" name="action" value="edit_draft">Save draft</button></form></details>'
+    : '<details><summary>Read email draft</summary><div class="draft">' + esc(lead.body) + '</div></details>';
+  return '<article class="lead"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + review + send + '</article>';
 }).join('');
 const filterOptions = [...statuses].map(([value, label]) =>
   '<option value="' + value + '"' + (status === value ? ' selected' : '') + '>' + label + '</option>'
@@ -164,7 +198,7 @@ button.secondary{background:white;color:var(--accent)} aside button{margin-top:.
 <main class="wrap">
 <section id="queue" aria-labelledby="queue-title">
   <h2 id="queue-title">Lead queue</h2><p class="meta">Daily target · 20 leads</p>
-  ${sendMessage ? '<p class="notice" role="status">' + esc(sendMessage) + '</p>' : ''}
+  ${sendMessage || draftMessage ? '<p class="notice" role="status">' + esc(sendMessage || draftMessage) + '</p>' : ''}
   <form class="filters" method="get" action="/#queue" role="search">
     <div class="search"><label for="q">Search leads</label><input type="search" name="q" id="q" maxlength="120" value="${esc(search)}" placeholder="Business, email, or subject"></div>
     <div><label for="status">Status</label><select id="status" name="status"><option value="">All statuses</option>${filterOptions}</select></div>
