@@ -17,6 +17,11 @@ const createLeadMessages = `CREATE TABLE IF NOT EXISTS lead_messages (
   lead_id INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE, accepted_at INTEGER NOT NULL
 )`;
 
+const createOptOuts = `CREATE TABLE IF NOT EXISTS lead_opt_outs (
+  email TEXT PRIMARY KEY COLLATE NOCASE, opted_out_at INTEGER NOT NULL
+)`;
+const insertContactableLead = `INSERT OR IGNORE INTO leads (business,email,subject,body)
+  SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = ?2)`;
 const createLeadFollowUps = `CREATE TABLE IF NOT EXISTS lead_followups (
   lead_id INTEGER PRIMARY KEY REFERENCES leads(id) ON DELETE CASCADE,
   follow_up_on TEXT,
@@ -39,7 +44,8 @@ async function dueFollowUps(db, today) {
   const {results} = await db.prepare(`
     SELECT leads.business, leads.email, lead_followups.follow_up_on
     FROM lead_followups JOIN leads ON leads.id = lead_followups.lead_id
-    WHERE follow_up_on <= ? ORDER BY follow_up_on, leads.id LIMIT 7
+    WHERE follow_up_on <= ? AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
+    ORDER BY follow_up_on, leads.id LIMIT 7
   `).bind(today).all();
   if (!results.length) return '<p class="panel-copy">No follow-ups due. Set a date on a lead to add it here.</p>';
   return '<ul>' + results.slice(0, 6).map(lead => {
@@ -170,6 +176,7 @@ await env.DB.batch([
   env.DB.prepare("CREATE TABLE IF NOT EXISTS leads (id INTEGER PRIMARY KEY, business TEXT NOT NULL, email TEXT UNIQUE NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')"),
   env.DB.prepare(createLeadMessages),
   env.DB.prepare(createLeadFollowUps),
+  env.DB.prepare(createOptOuts),
   env.DB.prepare(createFollowUpIndex),
   env.DB.prepare(createDeliveryEvents),
   env.DB.prepare(createDeliveryIndex),
@@ -178,12 +185,14 @@ const esc = escapeHtml;
 const statuses = new Map([
   ['pending', 'Needs review'], ['approved', 'Approved'], ['rejected', 'Rejected'],
   ['sent', 'Accepted by Resend'], ['sending', 'Send in progress or unconfirmed'],
+  ['opted_out', 'Do not contact'],
 ]);
 function renderLead(lead) {
-  const label = deliveryLabels.get(lead.delivery_event) || statuses.get(lead.status) || lead.status;
-  const review = lead.status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
-  const send = lead.status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
-  const editable = lead.status === 'pending' || lead.status === 'approved';
+  const status = lead.opted_out ? 'opted_out' : lead.status;
+  const label = (lead.opted_out ? null : deliveryLabels.get(lead.delivery_event)) || statuses.get(status) || status;
+  const review = status === 'pending' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="approved">Approve draft</button><button class="secondary" name="action" value="rejected">Reject</button></form>' : '';
+  const send = status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
+  const editable = status === 'pending' || status === 'approved';
   const id = esc(lead.id);
   const draft = editable
     ? '<details><summary>Review or edit email draft</summary><form method="post">' +
@@ -203,7 +212,12 @@ function renderLead(lead) {
     '" name="notes" rows="3" maxlength="4000">\n' + esc(lead.notes || '') + '</textarea></div>' +
     '<p class="meta">These notes stay in Modevo Sales. Clear the date to remove the reminder.</p>' +
     '<button class="secondary" name="action" value="save_followup">Save follow-up</button></form></details>';
-  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(lead.status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + followUp + review + send + '</article>';
+  const contactPreference = lead.opted_out ? '' :
+    '<details class="lead-followup"><summary>Contact preference</summary>' +
+    '<p class="meta">Mark this address as opted out to block future emails and imports.</p>' +
+    '<form method="post"><input type="hidden" name="id" value="' + id + '">' +
+    '<button class="secondary" name="action" value="opt_out">Mark do not contact</button></form></details>';
+  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + followUp + review + send + contactPreference + '</article>';
 }
 if (request.method === 'GET' && new URL(request.url).pathname === '/activity/opens') {
   const requested = Number(new URL(request.url).searchParams.get('limit'));
@@ -274,6 +288,18 @@ if(action==='edit_draft'){
   next.hash = 'queue';
   return Response.redirect(next, 303);
 }
+if(action==='opt_out'){
+  const id = Number(f.get('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
+  const lead = await env.DB.prepare('SELECT email FROM leads WHERE id=?').bind(id).first();
+  if (!lead) return new Response('Lead unavailable', {status: 404, headers});
+  await env.DB.prepare('INSERT OR IGNORE INTO lead_opt_outs (email, opted_out_at) VALUES (?, ?)')
+    .bind(lead.email.trim().toLowerCase(), Date.now()).run();
+  const next = new URL(request.url);
+  next.searchParams.set('contact', 'opted-out');
+  next.hash = 'queue';
+  return Response.redirect(next, 303);
+}
 if(action==='send_lead'){
   const result = code => {
     const next = new URL(request.url);
@@ -286,9 +312,15 @@ if(action==='send_lead'){
   const apiKey = env.RESEND_API_KEY?.trim();
   if (!apiKey) return result('missing-key');
   const lead = await env.DB.prepare(
-    "UPDATE leads SET status='sending' WHERE id=? AND status='approved' RETURNING email, subject, body"
+    `UPDATE leads SET status='sending' WHERE id=? AND status='approved'
+      AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
+      RETURNING email, subject, body`
   ).bind(id).first();
-  if (!lead) return result('unavailable');
+  if (!lead) {
+    const blocked = await env.DB.prepare('SELECT 1 FROM leads JOIN lead_opt_outs ON lead_opt_outs.email = leads.email WHERE leads.id=?')
+      .bind(id).first();
+    return result(blocked ? 'opted-out' : 'unavailable');
+  }
 
   const outcome = await sendEmail(apiKey, {
     to: lead.email,
@@ -315,20 +347,29 @@ let rows;try{rows=JSON.parse(String(f.get('leads')||''))}catch{return new Respon
 if(!Array.isArray(rows)||rows.length>100||!rows.length)return new Response('Expected 1–100 leads',{status:400});
 const values=rows.map(r=>['business','email','subject','body'].map(k=>typeof r?.[k]==='string'?r[k].trim():''));
 for(const v of values){v[1]=v[1].toLowerCase();if(v.some(x=>!x||x.length>10000)||!/^\S+@\S+\.\S+$/.test(v[1]))return new Response('Invalid lead in batch',{status:400});}
-const results=await env.DB.batch(values.map(v=>env.DB.prepare('INSERT OR IGNORE INTO leads (business,email,subject,body) VALUES (?,?,?,?)').bind(...v)));
+const results=await env.DB.batch(values.map(v=>env.DB.prepare(insertContactableLead).bind(...v)));
 const count=results.reduce((n,r)=>n+(r.meta?.changes||0),0);
 return Response.redirect(new URL('/?status=pending&imported='+count+'&skipped='+(values.length-count)+'#queue',request.url),303);
 }
-if(action==='add'){const vals=['business','email','subject','body'].map(k=>String(f.get(k)||'').trim()); vals[1]=vals[1].toLowerCase(); if(vals.some(v=>!v||v.length>10000)||!/^\S+@\S+\.\S+$/.test(vals[1]))return new Response('Invalid lead',{status:400}); await env.DB.prepare('INSERT OR IGNORE INTO leads (business,email,subject,body) VALUES (?,?,?,?)').bind(...vals).run();}
+if(action==='add'){
+  const vals = ['business','email','subject','body'].map(key => String(f.get(key) || '').trim());
+  vals[1] = vals[1].toLowerCase();
+  if (vals.some(v => !v || v.length > 10000) || !/^\S+@\S+\.\S+$/.test(vals[1])) return new Response('Invalid lead', {status: 400});
+  const inserted = await env.DB.prepare(insertContactableLead).bind(...vals).run();
+  const next = new URL('/', request.url);
+  if (!inserted.meta.changes) next.searchParams.set('contact', 'not-added');
+  return Response.redirect(next, 303);
+}
 else if (action === 'approved' || action === 'rejected') {
   const id = Number(f.get('id'));
   if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
   const lead = await env.DB.prepare(`UPDATE leads SET status=? WHERE id=? AND status='pending'
+    AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
     RETURNING *, (SELECT follow_up_on FROM lead_followups WHERE lead_id=leads.id) AS follow_up_on,
     (SELECT notes FROM lead_followups WHERE lead_id=leads.id) AS notes`)
     .bind(action, id).first();
   if (request.headers.get('X-Modevo-Review') === '1') {
-    return Response.json(lead ? {card: renderLead(lead), status: lead.status} : {error: 'This lead has already been reviewed.'},
+    return Response.json(lead ? {card: renderLead(lead), status: lead.status} : {error: 'This lead has already been reviewed or is marked Do not contact.'},
       {status: lead ? 200 : 409, headers: {'Cache-Control': 'no-store'}});
   }
   const redirect = new URL(request.url);
@@ -344,17 +385,19 @@ const today = localToday();
 const requestedStatus = params.get('status');
 const status = requestedStatus === 'due' || statuses.has(requestedStatus) ? requestedStatus : '';
 const queuePageSize = 25;
-const where = `WHERE (? = '' OR leads.status = ? OR (? = 'due' AND follow_up_on <= ?))
-  AND (? = '' OR instr(lower(business || ' ' || email || ' ' || subject), lower(?)) > 0)`;
-const matching = [status, status, status, today, search, search];
-const joinFollowUps = 'FROM leads LEFT JOIN lead_followups ON lead_followups.lead_id = leads.id';
+const where = `WHERE (? = '' OR (? = 'opted_out' AND lead_opt_outs.email IS NOT NULL)
+  OR (lead_opt_outs.email IS NULL AND (leads.status = ? OR (? = 'due' AND follow_up_on <= ?))))
+  AND (? = '' OR instr(lower(business || ' ' || leads.email || ' ' || subject), lower(?)) > 0)`;
+const matching = [status, status, status, status, today, search, search];
+const joinFollowUps = `FROM leads LEFT JOIN lead_followups ON lead_followups.lead_id = leads.id
+  LEFT JOIN lead_opt_outs ON lead_opt_outs.email = leads.email`;
 const {total} = await env.DB.prepare('SELECT COUNT(*) AS total ' + joinFollowUps + ' ' + where).bind(...matching).first();
 const pages = Math.max(1, Math.ceil(total / queuePageSize));
 const requestedPage = Number(params.get('page'));
 const queuePage = Number.isSafeInteger(requestedPage) ? Math.max(1, Math.min(requestedPage, pages)) : 1;
 const offset = (queuePage - 1) * queuePageSize;
 const {results} = await env.DB.prepare(
-  `SELECT leads.*, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes,
+  `SELECT leads.*, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes, lead_opt_outs.email IS NOT NULL AS opted_out,
     (SELECT event_type FROM delivery_events WHERE message_id = lead_messages.message_id
       AND event_type <> 'email.opened'
       ORDER BY occurred_at DESC, event_id DESC LIMIT 1) AS delivery_event
@@ -383,6 +426,7 @@ const sendResult = params.get('send');
 const sendMessages = new Map([
   ['ok', 'Resend accepted the lead email. Check Resend for delivery status.'],
   ['missing-key', 'Cloudflare is missing the RESEND_API_KEY secret.'],
+  ['opted-out', 'This address is marked Do not contact. No email was sent.'],
   ['unavailable', 'This draft is no longer available to send. Check its current status.'],
   ['unconfirmed', 'Resend acceptance could not be confirmed. Check Resend for this recipient before attempting to send again.'],
 ]);
@@ -495,7 +539,7 @@ aside h2, #import h2 { font-size: 1.22rem; }
 .badge[data-status=pending] { color: #654806; background: #fff0c7; }
 .badge[data-status=approved] { color: #125843; background: #d7f3e5; }
 .badge[data-status=sent] { color: #214d70; background: #e1eff8; }
-.badge[data-status=rejected] { color: #7b3147; background: #fde5ec; }
+.badge[data-status=rejected], .badge[data-status=opted_out] { color: #7b3147; background: #fde5ec; }
 details { border-top: 1px solid var(--line); padding-top: .65rem; }
 summary { cursor: pointer; color: var(--accent); font-weight: 710; }
 .draft { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .65rem; }
@@ -577,6 +621,8 @@ button:disabled { opacity: .65; cursor: wait; }
   ${env.RESEND_WEBHOOK_SECRET ? '' : '<p class="meta">Connect the Resend webhook to see delivery updates here.</p>'}
   ${sendMessage || draftMessage ? '<p class="notice" role="status">' + esc(sendMessage || draftMessage) + '</p>' : ''}
   ${params.get('followup') === 'saved' ? '<p class="notice" role="status">Follow-up saved.</p>' : ''}
+  ${params.get('contact') === 'opted-out' ? '<p class="notice" role="status">Address marked Do not contact.</p>' : ''}
+  ${params.get('contact') === 'not-added' ? '<p class="notice" role="status">Address was already in the queue or marked Do not contact.</p>' : ''}
   <nav class="status-filters" aria-label="Filter leads by status">${filterLinks}</nav>
   <form class="filters" id="lead-filter-form" method="get" action="/#queue" role="search">
     <input type="hidden" name="status" id="lead-filter-status" value="${status}">
