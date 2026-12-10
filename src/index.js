@@ -13,6 +13,7 @@ const createDeliveryEvents = `CREATE TABLE IF NOT EXISTS delivery_events (
 )`;
 const createDeliveryIndex = `CREATE INDEX IF NOT EXISTS delivery_events_message_time
   ON delivery_events (message_id, occurred_at DESC)`;
+const createLeads = "CREATE TABLE IF NOT EXISTS leads (id INTEGER PRIMARY KEY, business TEXT NOT NULL, email TEXT UNIQUE NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')";
 const createLeadMessages = `CREATE TABLE IF NOT EXISTS lead_messages (
   lead_id INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE, accepted_at INTEGER NOT NULL
 )`;
@@ -20,6 +21,16 @@ const createLeadMessages = `CREATE TABLE IF NOT EXISTS lead_messages (
 const createOptOuts = `CREATE TABLE IF NOT EXISTS lead_opt_outs (
   email TEXT PRIMARY KEY COLLATE NOCASE, opted_out_at INTEGER NOT NULL
 )`;
+const createScheduledEmails = `CREATE TABLE IF NOT EXISTS scheduled_emails (
+  lead_id INTEGER PRIMARY KEY REFERENCES leads(id) ON DELETE CASCADE,
+  send_at INTEGER NOT NULL,
+  consent_note TEXT NOT NULL,
+  scheduled_at INTEGER NOT NULL
+)`;
+const createSendSettings = `CREATE TABLE IF NOT EXISTS scheduled_email_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1), paused INTEGER NOT NULL
+)`;
+const noOptOut = 'NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)';
 const insertContactableLead = `INSERT OR IGNORE INTO leads (business,email,subject,body)
   SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = ?2)`;
 const createLeadFollowUps = `CREATE TABLE IF NOT EXISTS lead_followups (
@@ -165,7 +176,57 @@ try {
 }
 }
 
-export default { async fetch(request, env) {
+async function completeLeadSend(db, apiKey, lead, scheduled = false) {
+  const outcome = await sendEmail(apiKey, {
+    to: lead.email, subject: lead.subject, text: lead.body,
+  }, 'modevo-lead-' + lead.id);
+  const statements = [];
+  if (scheduled) statements.push(db.prepare('DELETE FROM scheduled_emails WHERE lead_id = ?').bind(lead.id));
+  let result = 'unconfirmed';
+  if (outcome?.messageId) {
+    statements.push(
+      db.prepare(`INSERT INTO lead_messages (lead_id, message_id, accepted_at) VALUES (?, ?, ?)
+        ON CONFLICT(lead_id) DO UPDATE SET message_id=excluded.message_id, accepted_at=excluded.accepted_at`)
+        .bind(lead.id, outcome.messageId, Date.now()),
+      db.prepare("UPDATE leads SET status='sent' WHERE id=? AND status='sending'").bind(lead.id),
+    );
+    result = 'ok';
+  } else if (/^4[0-9]{2}$/.test(outcome) && outcome !== '408' && outcome !== '409') {
+    statements.push(db.prepare("UPDATE leads SET status='approved' WHERE id=? AND status='sending'").bind(lead.id));
+    result = outcome;
+  }
+  if (statements.length) await db.batch(statements);
+  return result;
+}
+
+async function processScheduledEmail(env, scheduledTime) {
+  const apiKey = env.RESEND_API_KEY?.trim();
+  if (!env.DB || !apiKey) return;
+  await env.DB.batch([
+    env.DB.prepare(createLeads), env.DB.prepare(createLeadMessages), env.DB.prepare(createOptOuts),
+    env.DB.prepare(createScheduledEmails), env.DB.prepare(createSendSettings),
+  ]);
+  const lead = await env.DB.prepare(`
+    UPDATE leads SET status = 'sending'
+    WHERE id = (
+      SELECT leads.id FROM scheduled_emails JOIN leads ON leads.id = scheduled_emails.lead_id
+      WHERE leads.status = 'queued' AND send_at <= ? AND ${noOptOut}
+        AND COALESCE((SELECT paused FROM scheduled_email_settings WHERE id = 1), 1) = 0
+      ORDER BY send_at, leads.id LIMIT 1
+    )
+    RETURNING id, email, subject, body
+  `).bind(scheduledTime).first();
+  if (lead) {
+    const result = await completeLeadSend(env.DB, apiKey, lead, true);
+    if (result !== 'ok') console.error('Scheduled email send result', lead.id, result);
+  }
+}
+
+export default {
+async scheduled(controller, env) {
+  await processScheduledEmail(env, controller.scheduledTime);
+},
+async fetch(request, env) {
 if (new URL(request.url).pathname === '/webhooks/resend') return receiveDeliveryEvent(request, env);
 const headers={'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','x-frame-options':'DENY'};
 if(!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length<16) return new Response('Setup required: configure ADMIN_PASSWORD secret (16+ characters).',{status:503});
@@ -173,10 +234,12 @@ const auth=request.headers.get('Authorization')||''; let valid=false; try {valid
 if(!valid)return new Response('Login required',{status:401,headers:{'WWW-Authenticate':'Basic realm="Modevo Sales"','Cache-Control':'no-store'}});
 if(!env.DB)return new Response('Setup required: bind D1 database as DB',{status:503});
 await env.DB.batch([
-  env.DB.prepare("CREATE TABLE IF NOT EXISTS leads (id INTEGER PRIMARY KEY, business TEXT NOT NULL, email TEXT UNIQUE NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')"),
+  env.DB.prepare(createLeads),
   env.DB.prepare(createLeadMessages),
   env.DB.prepare(createLeadFollowUps),
   env.DB.prepare(createOptOuts),
+  env.DB.prepare(createScheduledEmails),
+  env.DB.prepare(createSendSettings),
   env.DB.prepare(createFollowUpIndex),
   env.DB.prepare(createDeliveryEvents),
   env.DB.prepare(createDeliveryIndex),
@@ -184,7 +247,7 @@ await env.DB.batch([
 const esc = escapeHtml;
 const statuses = new Map([
   ['pending', 'Needs review'], ['approved', 'Approved'], ['rejected', 'Rejected'],
-  ['sent', 'Accepted by Resend'], ['sending', 'Send in progress or unconfirmed'],
+  ['queued', 'Scheduled'], ['sent', 'Accepted by Resend'], ['sending', 'Send in progress or unconfirmed'],
   ['opted_out', 'Do not contact'],
 ]);
 function renderLead(lead) {
@@ -198,6 +261,17 @@ function renderLead(lead) {
   const send = status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
   const editable = status === 'pending' || status === 'approved';
   const id = esc(lead.id);
+  const scheduling = status === 'approved' ? `<details><summary>Schedule email</summary><form method="post">
+    <input type="hidden" name="id" value="${id}">
+    <div class="field"><label for="send-at-${id}">Send date and time (Pakistan time)</label>
+      <input id="send-at-${id}" type="datetime-local" name="send_at" required></div>
+    <div class="field"><label for="consent-${id}">How did this contact opt in?</label>
+      <input id="consent-${id}" name="consent_note" maxlength="500" required placeholder="For example, checked the email consent box on our inquiry form"></div>
+    <p class="meta">Save draft changes first. Only schedule email for contacts who agreed to receive it.</p>
+    <button name="action" value="schedule_email">Schedule email</button></form></details>`
+    : status === 'queued' ? `<p class="meta">Scheduled for ${esc(activityTime.format(lead.send_at))} (Pakistan time)</p>
+    <form method="post"><input type="hidden" name="id" value="${id}">
+    <button class="secondary" name="action" value="cancel_scheduled_email">Cancel scheduled send</button></form>` : '';
   const draft = editable
     ? '<details><summary>Review or edit email draft</summary><form method="post">' +
       '<input type="hidden" name="id" value="' + id + '">' +
@@ -221,7 +295,7 @@ function renderLead(lead) {
     '<p class="meta">Mark this address as opted out to block future emails and imports.</p>' +
     '<form method="post"><input type="hidden" name="id" value="' + id + '">' +
     '<button class="secondary" name="action" value="opt_out">Mark do not contact</button></form></details>';
-  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + followUp + review + send + contactPreference + '</article>';
+  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + followUp + review + send + scheduling + contactPreference + '</article>';
 }
 if (request.method === 'GET' && new URL(request.url).pathname === '/activity/opens') {
   const requested = Number(new URL(request.url).searchParams.get('limit'));
@@ -292,13 +366,58 @@ if(action==='edit_draft'){
   next.hash = 'queue';
   return Response.redirect(next, 303);
 }
+if (['schedule_email', 'cancel_scheduled_email', 'pause_scheduled_email', 'resume_scheduled_email'].includes(action)) {
+  const next = new URL('/', request.url);
+  next.hash = 'scheduled-email';
+  if (action === 'pause_scheduled_email' || action === 'resume_scheduled_email') {
+    await env.DB.prepare(`INSERT INTO scheduled_email_settings (id, paused) VALUES (1, ?)
+      ON CONFLICT(id) DO UPDATE SET paused = excluded.paused`)
+      .bind(Number(action === 'pause_scheduled_email')).run();
+    return Response.redirect(next, 303);
+  }
+
+  const id = Number(f.get('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
+  if (action === 'schedule_email') {
+    const date = f.get('send_at');
+    const note = f.get('consent_note');
+    const sendAt = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(date)
+      ? Date.parse(date + '+05:00') : NaN;
+    if (!Number.isFinite(sendAt) || sendAt <= Date.now() ||
+        new Date(sendAt + 5 * 3600000).toISOString().slice(0, 16) !== date ||
+        typeof note !== 'string' || !note.trim() || note.length > 500) {
+      return new Response('Enter a future date and time in Pakistan time and a valid opt-in note.', {status: 400, headers});
+    }
+    const [saved] = await env.DB.batch([
+      env.DB.prepare(`INSERT INTO scheduled_emails (lead_id, send_at, consent_note, scheduled_at)
+        SELECT id, ?, ?, ? FROM leads WHERE id = ? AND status = 'approved' AND ${noOptOut}`)
+        .bind(sendAt, note.trim(), Date.now(), id),
+      env.DB.prepare(`UPDATE leads SET status = 'queued' WHERE id = ? AND status = 'approved'
+        AND EXISTS (SELECT 1 FROM scheduled_emails WHERE lead_id = leads.id)`).bind(id),
+    ]);
+    next.searchParams.set('scheduled', saved.meta.changes ? 'saved' : 'unavailable');
+  } else {
+    const [cancelled] = await env.DB.batch([
+      env.DB.prepare("UPDATE leads SET status = 'approved' WHERE id = ? AND status = 'queued'").bind(id),
+      env.DB.prepare(`DELETE FROM scheduled_emails WHERE lead_id = ?
+        AND EXISTS (SELECT 1 FROM leads WHERE id = ? AND status = 'approved')`).bind(id, id),
+    ]);
+    next.searchParams.set('scheduled', cancelled.meta.changes ? 'cancelled' : 'unavailable');
+  }
+  return Response.redirect(next, 303);
+}
 if(action==='opt_out'){
   const id = Number(f.get('id'));
   if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
   const lead = await env.DB.prepare('SELECT email FROM leads WHERE id=?').bind(id).first();
   if (!lead) return new Response('Lead unavailable', {status: 404, headers});
-  await env.DB.prepare('INSERT OR IGNORE INTO lead_opt_outs (email, opted_out_at) VALUES (?, ?)')
-    .bind(lead.email.trim().toLowerCase(), Date.now()).run();
+  await env.DB.batch([
+    env.DB.prepare('INSERT OR IGNORE INTO lead_opt_outs (email, opted_out_at) VALUES (?, ?)')
+      .bind(lead.email.trim().toLowerCase(), Date.now()),
+    env.DB.prepare("DELETE FROM scheduled_emails WHERE lead_id IN (SELECT id FROM leads WHERE email = ? COLLATE NOCASE AND status = 'queued')")
+      .bind(lead.email),
+    env.DB.prepare("UPDATE leads SET status = 'approved' WHERE email = ? COLLATE NOCASE AND status = 'queued'").bind(lead.email),
+  ]);
   const next = new URL(request.url);
   next.searchParams.set('contact', 'opted-out');
   next.hash = 'queue';
@@ -318,7 +437,7 @@ if(action==='send_lead'){
   const lead = await env.DB.prepare(
     `UPDATE leads SET status='sending' WHERE id=? AND status='approved'
       AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
-      RETURNING email, subject, body`
+      RETURNING id, email, subject, body`
   ).bind(id).first();
   if (!lead) {
     const blocked = await env.DB.prepare('SELECT 1 FROM leads JOIN lead_opt_outs ON lead_opt_outs.email = leads.email WHERE leads.id=?')
@@ -326,25 +445,7 @@ if(action==='send_lead'){
     return result(blocked ? 'opted-out' : 'unavailable');
   }
 
-  const outcome = await sendEmail(apiKey, {
-    to: lead.email,
-    subject: lead.subject,
-    text: lead.body,
-  }, 'modevo-lead-' + id);
-  if (outcome?.messageId) {
-    await env.DB.batch([
-      env.DB.prepare(`INSERT INTO lead_messages (lead_id, message_id, accepted_at) VALUES (?, ?, ?)
-        ON CONFLICT(lead_id) DO UPDATE SET message_id=excluded.message_id, accepted_at=excluded.accepted_at`)
-        .bind(id, outcome.messageId, Date.now()),
-      env.DB.prepare("UPDATE leads SET status='sent' WHERE id=? AND status='sending'").bind(id),
-    ]);
-    return result('ok');
-  }
-  if (/^4[0-9]{2}$/.test(outcome) && outcome !== '408' && outcome !== '409') {
-    await env.DB.prepare("UPDATE leads SET status='approved' WHERE id=? AND status='sending'").bind(id).run();
-    return result(outcome);
-  }
-  return result('unconfirmed');
+  return result(await completeLeadSend(env.DB, apiKey, lead));
 }
 if(action==='bulk_import'){
 let rows;try{rows=JSON.parse(String(f.get('leads')||''))}catch{return new Response('Invalid JSON',{status:400})}
@@ -404,11 +505,12 @@ const requestedPage = Number(params.get('page'));
 const queuePage = Number.isSafeInteger(requestedPage) ? Math.max(1, Math.min(requestedPage, pages)) : 1;
 const offset = (queuePage - 1) * queuePageSize;
 const {results} = await env.DB.prepare(
-  `SELECT leads.*, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes, lead_opt_outs.email IS NOT NULL AS opted_out,
+  `SELECT leads.*, scheduled_emails.send_at, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes, lead_opt_outs.email IS NOT NULL AS opted_out,
     (SELECT event_type FROM delivery_events WHERE message_id = lead_messages.message_id
       AND event_type <> 'email.opened'
       ORDER BY occurred_at DESC, event_id DESC LIMIT 1) AS delivery_event
   ${joinFollowUps}
+  LEFT JOIN scheduled_emails ON leads.id = scheduled_emails.lead_id
   LEFT JOIN lead_messages ON leads.id = lead_messages.lead_id AND leads.status = 'sent'
   ${where}
   ORDER BY CASE WHEN ? = 'due' THEN follow_up_on END, leads.id DESC LIMIT ? OFFSET ?`
@@ -469,6 +571,16 @@ const queueResults = '<p id="visible-leads" class="meta">' + range + '</p><div c
 if (request.headers.get('X-Modevo-Queue') === '1') {
   return Response.json({results: queueResults, status, search, page: queuePage}, {headers: {'Cache-Control': 'no-store'}});
 }
+const [settings, scheduledCount] = await Promise.all([
+  env.DB.prepare('SELECT paused FROM scheduled_email_settings WHERE id = 1').first(),
+  env.DB.prepare("SELECT COUNT(*) AS total FROM leads WHERE status = 'queued'").first(),
+]);
+const paused = settings?.paused !== 0;
+const scheduleNotice = new Map([
+  ['saved', 'Email scheduled.'],
+  ['cancelled', 'Scheduled send cancelled. The draft is approved.'],
+  ['unavailable', 'This draft is no longer available for that action. Check its current status.'],
+]).get(params.get('scheduled'));
 const [opens, followUps] = await Promise.all([recentEmailOpens(env.DB), dueFollowUps(env.DB, today)]);
 return new Response(`<!doctype html>
 <html lang="en">
@@ -676,6 +788,17 @@ button:disabled { opacity: .65; cursor: wait; }
   </form>
 </section>
 <div id="import">${bulkImport}</div>
+<section id="scheduled-email">
+  <h2>Scheduled emails</h2>
+  <p class="panel-copy">${paused ? 'Sending paused' : 'Sending active'} · ${scheduledCount.total} queued</p>
+  ${scheduleNotice ? '<p class="notice" role="status">' + esc(scheduleNotice) + '</p>' : ''}
+  <form class="actions" method="post" action="/">
+    <a href="/?status=queued#queue">View scheduled emails</a>
+    <button class="secondary" name="action" value="${paused ? 'resume_scheduled_email' : 'pause_scheduled_email'}">
+      ${paused ? 'Resume sending' : 'Pause sending'}
+    </button>
+  </form>
+</section>
 <section id="email">
   <h2>Email delivery test</h2><p class="panel-copy">Send a test to info@modevodesign.com through Resend.</p>
   ${smtpMessage ? '<p class="notice" role="status">' + esc(smtpMessage) + '</p>' : ''}

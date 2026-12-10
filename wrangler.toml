@@ -5,3 +5,6 @@ compatibility_date = "2026-12-08"
 binding = "DB"
 database_name = "modevosales"
 database_id = "6045752d-f093-4679-a745-171383521ec1"
+
+[triggers]
+crons = ["* * * * *"]
