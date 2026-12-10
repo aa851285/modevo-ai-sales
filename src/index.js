@@ -21,6 +21,12 @@ const createLeadMessages = `CREATE TABLE IF NOT EXISTS lead_messages (
 const createOptOuts = `CREATE TABLE IF NOT EXISTS lead_opt_outs (
   email TEXT PRIMARY KEY COLLATE NOCASE, opted_out_at INTEGER NOT NULL
 )`;
+const createLeadReplies = `CREATE TABLE IF NOT EXISTS lead_replies (
+  lead_id INTEGER PRIMARY KEY REFERENCES leads(id) ON DELETE CASCADE,
+  replied_at INTEGER NOT NULL,
+  handled_at INTEGER
+)`;
+const noReply = 'NOT EXISTS (SELECT 1 FROM lead_replies WHERE lead_id = leads.id)';
 const createScheduledEmails = `CREATE TABLE IF NOT EXISTS scheduled_emails (
   lead_id INTEGER PRIMARY KEY REFERENCES leads(id) ON DELETE CASCADE,
   send_at INTEGER NOT NULL,
@@ -56,6 +62,7 @@ async function dueFollowUps(db, today) {
     SELECT leads.business, leads.email, lead_followups.follow_up_on
     FROM lead_followups JOIN leads ON leads.id = lead_followups.lead_id
     WHERE follow_up_on <= ? AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
+      AND NOT EXISTS (SELECT 1 FROM lead_replies WHERE lead_id = leads.id AND handled_at IS NULL)
     ORDER BY follow_up_on, leads.id LIMIT 7
   `).bind(today).all();
   if (!results.length) return '<p class="panel-copy">No follow-ups due. Set a date on a lead to add it here.</p>';
@@ -204,13 +211,13 @@ async function processScheduledEmail(env, scheduledTime) {
   if (!env.DB || !apiKey) return;
   await env.DB.batch([
     env.DB.prepare(createLeads), env.DB.prepare(createLeadMessages), env.DB.prepare(createOptOuts),
-    env.DB.prepare(createScheduledEmails), env.DB.prepare(createSendSettings),
+    env.DB.prepare(createScheduledEmails), env.DB.prepare(createSendSettings), env.DB.prepare(createLeadReplies),
   ]);
   const lead = await env.DB.prepare(`
     UPDATE leads SET status = 'sending'
     WHERE id = (
       SELECT leads.id FROM scheduled_emails JOIN leads ON leads.id = scheduled_emails.lead_id
-      WHERE leads.status = 'queued' AND send_at <= ? AND ${noOptOut}
+      WHERE leads.status = 'queued' AND send_at <= ? AND ${noOptOut} AND ${noReply}
         AND COALESCE((SELECT paused FROM scheduled_email_settings WHERE id = 1), 1) = 0
       ORDER BY send_at, leads.id LIMIT 1
     )
@@ -239,6 +246,7 @@ await env.DB.batch([
   env.DB.prepare(createLeadFollowUps),
   env.DB.prepare(createOptOuts),
   env.DB.prepare(createScheduledEmails),
+  env.DB.prepare(createLeadReplies),
   env.DB.prepare(createSendSettings),
   env.DB.prepare(createFollowUpIndex),
   env.DB.prepare(createDeliveryEvents),
@@ -258,10 +266,10 @@ function renderLead(lead) {
     : status === 'rejected' ? '<button class="secondary" name="action" value="restore_review">Restore to Needs review</button>' : '';
   const review = reviewButtons ? '<form class="actions" method="post"><input type="hidden" name="id" value="' +
     esc(lead.id) + '">' + reviewButtons + '</form>' : '';
-  const send = status === 'approved' ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
+  const send = status === 'approved' && !lead.replied_at ? '<form class="actions" method="post"><input type="hidden" name="id" value="' + esc(lead.id) + '"><button name="action" value="send_lead">Send email</button></form>' : '';
   const editable = status === 'pending' || status === 'approved';
   const id = esc(lead.id);
-  const scheduling = status === 'approved' ? `<details><summary>Schedule email</summary><form method="post">
+  const scheduling = status === 'approved' && !lead.replied_at ? `<details><summary>Schedule email</summary><form method="post">
     <input type="hidden" name="id" value="${id}">
     <div class="field"><label for="send-at-${id}">Send date and time (Pakistan time)</label>
       <input id="send-at-${id}" type="datetime-local" name="send_at" required></div>
@@ -290,12 +298,21 @@ function renderLead(lead) {
     '" name="notes" rows="3" maxlength="4000">\n' + esc(lead.notes || '') + '</textarea></div>' +
     '<p class="meta">These notes stay in Modevo Sales. Clear the date to remove the reminder.</p>' +
     '<button class="secondary" name="action" value="save_followup">Save follow-up</button></form></details>';
+  const replyControls = lead.replied_at || ['approved', 'queued', 'sending', 'sent'].includes(status)
+    ? `<form class="actions" method="post"><input type="hidden" name="id" value="${id}">
+      ${lead.replied_at
+        ? '<span class="badge">' + (lead.handled_at ? 'Reply handled' : 'Reply needs attention') + ' · ' +
+          esc(activityTime.format(lead.replied_at)) + '</span>' +
+          (lead.handled_at ? '' : '<button class="secondary" name="action" value="handle_reply">Mark reply handled</button>') +
+          '<button class="secondary" name="action" value="undo_reply">Undo reply status</button>'
+        : '<button class="secondary" name="action" value="mark_replied">Mark as replied</button>'}
+      </form>` : '';
   const contactPreference = lead.opted_out ? '' :
     '<details class="lead-followup"><summary>Contact preference</summary>' +
     '<p class="meta">Mark this address as opted out to block future emails and imports.</p>' +
     '<form method="post"><input type="hidden" name="id" value="' + id + '">' +
     '<button class="secondary" name="action" value="opt_out">Mark do not contact</button></form></details>';
-  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + followUp + review + send + scheduling + contactPreference + '</article>';
+  return '<article class="lead" data-lead-id="' + id + '"><div class="lead-header"><div><h3>' + esc(lead.business) + '</h3><p class="recipient">' + esc(lead.email) + '</p></div><span class="badge" data-status="' + esc(status) + '">' + esc(label) + '</span></div><p class="subject">' + esc(lead.subject) + '</p>' + draft + followUp + review + send + scheduling + replyControls + contactPreference + '</article>';
 }
 if (request.method === 'GET' && new URL(request.url).pathname === '/activity/opens') {
   const requested = Number(new URL(request.url).searchParams.get('limit'));
@@ -305,6 +322,29 @@ if (request.method === 'GET' && new URL(request.url).pathname === '/activity/ope
 if(request.method==='POST'){
 if(request.headers.get('Origin')!==new URL(request.url).origin)return new Response('Forbidden',{status:403});
 const f=await request.formData(); const action=f.get('action');
+if (['mark_replied', 'handle_reply', 'undo_reply'].includes(action)) {
+  const id = Number(f.get('id'));
+  if (!Number.isSafeInteger(id) || id < 1) return new Response('Invalid lead', {status: 400, headers});
+  if (action === 'mark_replied') {
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO lead_replies (lead_id, replied_at)
+        SELECT id, ? FROM leads WHERE id = ? AND status IN ('approved', 'queued', 'sending', 'sent')`).bind(Date.now(), id),
+      env.DB.prepare(`DELETE FROM scheduled_emails WHERE lead_id = ?
+        AND EXISTS (SELECT 1 FROM leads WHERE id = ? AND status = 'queued')
+        AND EXISTS (SELECT 1 FROM lead_replies WHERE lead_id = ?)`).bind(id, id, id),
+      env.DB.prepare(`UPDATE leads SET status = 'approved' WHERE id = ? AND status = 'queued'
+        AND EXISTS (SELECT 1 FROM lead_replies WHERE lead_id = ?)`).bind(id, id),
+    ]);
+  } else if (action === 'handle_reply') {
+    await env.DB.prepare('UPDATE lead_replies SET handled_at = ? WHERE lead_id = ? AND handled_at IS NULL')
+      .bind(Date.now(), id).run();
+  } else {
+    await env.DB.prepare('DELETE FROM lead_replies WHERE lead_id = ?').bind(id).run();
+  }
+  const next = new URL(request.url);
+  next.hash = 'queue';
+  return Response.redirect(next, 303);
+}
 if(action==='smtp_test'){
   const apiKey = env.RESEND_API_KEY?.trim();
   const result = apiKey ? await sendEmail(apiKey, {
@@ -390,7 +430,7 @@ if (['schedule_email', 'cancel_scheduled_email', 'pause_scheduled_email', 'resum
     }
     const [saved] = await env.DB.batch([
       env.DB.prepare(`INSERT INTO scheduled_emails (lead_id, send_at, consent_note, scheduled_at)
-        SELECT id, ?, ?, ? FROM leads WHERE id = ? AND status = 'approved' AND ${noOptOut}`)
+        SELECT id, ?, ?, ? FROM leads WHERE id = ? AND status = 'approved' AND ${noOptOut} AND ${noReply}`)
         .bind(sendAt, note.trim(), Date.now(), id),
       env.DB.prepare(`UPDATE leads SET status = 'queued' WHERE id = ? AND status = 'approved'
         AND EXISTS (SELECT 1 FROM scheduled_emails WHERE lead_id = leads.id)`).bind(id),
@@ -436,7 +476,7 @@ if(action==='send_lead'){
   if (!apiKey) return result('missing-key');
   const lead = await env.DB.prepare(
     `UPDATE leads SET status='sending' WHERE id=? AND status='approved'
-      AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
+      AND ${noOptOut} AND ${noReply}
       RETURNING id, email, subject, body`
   ).bind(id).first();
   if (!lead) {
@@ -474,7 +514,9 @@ else if (action === 'approved' || action === 'rejected' || action === 'restore_r
   const lead = await env.DB.prepare(`UPDATE leads SET status=? WHERE id=? AND status=?
     AND NOT EXISTS (SELECT 1 FROM lead_opt_outs WHERE email = leads.email)
     RETURNING *, (SELECT follow_up_on FROM lead_followups WHERE lead_id=leads.id) AS follow_up_on,
-    (SELECT notes FROM lead_followups WHERE lead_id=leads.id) AS notes`)
+    (SELECT notes FROM lead_followups WHERE lead_id=leads.id) AS notes,
+    (SELECT replied_at FROM lead_replies WHERE lead_id=leads.id) AS replied_at,
+    (SELECT handled_at FROM lead_replies WHERE lead_id=leads.id) AS handled_at`)
     .bind(toStatus, id, fromStatus).first();
   if (request.headers.get('X-Modevo-Review') === '1') {
     return Response.json(lead ? {card: renderLead(lead), status: lead.status} : {error: 'This lead’s status has changed or it is marked Do not contact.'},
@@ -491,21 +533,24 @@ const search = (params.get('q') || '').trim().slice(0, 120);
 
 const today = localToday();
 const requestedStatus = params.get('status');
-const status = requestedStatus === 'due' || statuses.has(requestedStatus) ? requestedStatus : '';
+const status = ['due', 'replies'].includes(requestedStatus) || statuses.has(requestedStatus) ? requestedStatus : '';
 const queuePageSize = 25;
 const where = `WHERE (? = '' OR (? = 'opted_out' AND lead_opt_outs.email IS NOT NULL)
-  OR (lead_opt_outs.email IS NULL AND (leads.status = ? OR (? = 'due' AND follow_up_on <= ?))))
+  OR (? = 'replies' AND replied_at IS NOT NULL AND handled_at IS NULL)
+  OR (lead_opt_outs.email IS NULL AND (leads.status = ? OR (? = 'due' AND follow_up_on <= ?
+    AND (replied_at IS NULL OR handled_at IS NOT NULL)))))
   AND (? = '' OR instr(lower(business || ' ' || leads.email || ' ' || subject), lower(?)) > 0)`;
-const matching = [status, status, status, status, today, search, search];
+const matching = [status, status, status, status, status, today, search, search];
 const joinFollowUps = `FROM leads LEFT JOIN lead_followups ON lead_followups.lead_id = leads.id
-  LEFT JOIN lead_opt_outs ON lead_opt_outs.email = leads.email`;
+  LEFT JOIN lead_opt_outs ON lead_opt_outs.email = leads.email
+  LEFT JOIN lead_replies ON lead_replies.lead_id = leads.id`;
 const {total} = await env.DB.prepare('SELECT COUNT(*) AS total ' + joinFollowUps + ' ' + where).bind(...matching).first();
 const pages = Math.max(1, Math.ceil(total / queuePageSize));
 const requestedPage = Number(params.get('page'));
 const queuePage = Number.isSafeInteger(requestedPage) ? Math.max(1, Math.min(requestedPage, pages)) : 1;
 const offset = (queuePage - 1) * queuePageSize;
 const {results} = await env.DB.prepare(
-  `SELECT leads.*, scheduled_emails.send_at, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes, lead_opt_outs.email IS NOT NULL AS opted_out,
+  `SELECT leads.*, lead_replies.replied_at, lead_replies.handled_at, scheduled_emails.send_at, lead_messages.message_id, lead_followups.follow_up_on, lead_followups.notes, lead_opt_outs.email IS NOT NULL AS opted_out,
     (SELECT event_type FROM delivery_events WHERE message_id = lead_messages.message_id
       AND event_type <> 'email.opened'
       ORDER BY occurred_at DESC, event_id DESC LIMIT 1) AS delivery_event
@@ -546,7 +591,7 @@ const draftMessage = new Map([
   ['unavailable', 'This draft can no longer be edited. Check its current status.'],
 ]).get(params.get('draft'));
 const queue = results.map(renderLead).join('');
-const filterLinks = [['', 'All leads'], ['due', 'Follow-ups due'], ...statuses].map(([value, label]) => {
+const filterLinks = [['', 'All leads'], ['due', 'Follow-ups due'], ['replies', 'Replies to handle'], ...statuses].map(([value, label]) => {
   const target = new URL('/', request.url);
   if (search) target.searchParams.set('q', search);
   if (value) target.searchParams.set('status', value);
@@ -571,9 +616,10 @@ const queueResults = '<p id="visible-leads" class="meta">' + range + '</p><div c
 if (request.headers.get('X-Modevo-Queue') === '1') {
   return Response.json({results: queueResults, status, search, page: queuePage}, {headers: {'Cache-Control': 'no-store'}});
 }
-const [settings, scheduledCount] = await Promise.all([
+const [settings, scheduledCount, replyCount] = await Promise.all([
   env.DB.prepare('SELECT paused FROM scheduled_email_settings WHERE id = 1').first(),
   env.DB.prepare("SELECT COUNT(*) AS total FROM leads WHERE status = 'queued'").first(),
+  env.DB.prepare("SELECT COUNT(*) AS total FROM lead_replies WHERE handled_at IS NULL").first(),
 ]);
 const paused = settings?.paused !== 0;
 const scheduleNotice = new Map([
@@ -719,6 +765,9 @@ button:disabled { opacity: .65; cursor: wait; }
   section, .lead { padding: .85rem; }
   .workspace-nav a { padding-inline: .45rem; }
 }
+#today { grid-column: 1 / -1; }
+.today-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: .65rem; margin-top: .85rem; }
+.today-actions a { display: block; padding: .75rem; border: 1px solid currentColor; border-radius: .65rem; }
 </style>
 </head>
 <body>
@@ -734,6 +783,17 @@ button:disabled { opacity: .65; cursor: wait; }
   </div>
 </header>
 <main class="wrap">
+<section id="today" aria-labelledby="today-title">
+  <h2 id="today-title">Today’s Work</h2>
+  <nav class="today-actions" aria-label="Today’s work">
+    <a href="/?status=pending#queue">Review new leads</a>
+    <a href="/?status=replies#queue">Replies to handle · ${replyCount.total}</a>
+    <a href="/?status=due#queue">Due follow-ups</a>
+    <a href="/?status=queued#queue">Scheduled emails · ${scheduledCount.total}</a>
+    <a href="#booking">Discovery calls</a>
+    <a href="#email-activity">Email activity</a>
+  </nav>
+</section>
 <section id="queue" aria-labelledby="queue-title">
   <h2 id="queue-title">Lead queue</h2>
   ${params.has('imported') ? '<p class="notice" role="status">Imported: ' + esc(params.get('imported')) + ' · Skipped: ' + esc(params.get('skipped')) + '</p>' : ''}
